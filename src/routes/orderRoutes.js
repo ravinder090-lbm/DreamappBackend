@@ -14,7 +14,13 @@ const ordersCache = new Map();
 
 export function invalidateOrdersCache(subAdminId) {
   if (subAdminId) {
-    ordersCache.delete(subAdminId.toString());
+    const sid = subAdminId.toString();
+    const prefix = `${sid}_`;
+    for (const key of ordersCache.keys()) {
+      if (key === sid || key.startsWith(prefix)) {
+        ordersCache.delete(key);
+      }
+    }
   }
 }
 
@@ -59,7 +65,7 @@ router.get("/", async (req, res, next) => {
     const page = parseInt(req.query.page) || 1;
     const limit = parseInt(req.query.limit) || 15;
     const search = req.query.search || "";
-    const cacheKey = req.user.id.toString();
+    const cacheKey = `${req.user.id}_${limit}`;
 
     // Fast Cache Hit for default listing (Page 1 with no search filter)
     if (page === 1 && !search) {
@@ -140,7 +146,8 @@ router.post("/", async (req, res, next) => {
       orderData.items = sanitizeOrderItems(orderData.items);
     }
     if (!orderData.orderNumber) {
-      orderData.orderNumber = `ORD-${Date.now().toString().slice(-6)}`;
+      const randomSuffix = Math.random().toString(36).substring(2, 5).toUpperCase();
+      orderData.orderNumber = `ORD-${Date.now().toString().slice(-6)}-${randomSuffix}`;
     }
     if (!orderData.customerName || !orderData.customerName.trim()) {
       orderData.customerName = "Walk-in Guest";

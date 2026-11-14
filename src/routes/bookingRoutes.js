@@ -89,4 +89,23 @@ router.post("/", async (req, res) => {
   }
 });
 
+// Delete a booking
+router.delete("/:id", async (req, res) => {
+  try {
+    const subAdminId = req.user.id;
+    const { id } = req.params;
+
+    const booking = await Booking.findOne({ where: { id, subAdminId } });
+    if (!booking) {
+      return res.status(404).json({ error: "Booking not found" });
+    }
+
+    await booking.destroy();
+    res.json({ message: "Booking deleted successfully" });
+  } catch (error) {
+    console.error("Delete booking error:", error);
+    res.status(500).json({ error: "Failed to delete booking" });
+  }
+});
+
 export default router;

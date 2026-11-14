@@ -121,7 +121,13 @@ Order.init(
         fields: ["subAdminId", "createdAt"]
       },
       {
+        fields: ["subAdminId", "status", "createdAt"]
+      },
+      {
         fields: ["customerPhone", "createdAt"]
+      },
+      {
+        fields: ["orderNumber"]
       }
     ]
   }

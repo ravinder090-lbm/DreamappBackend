@@ -13,7 +13,13 @@ const catalogCache = new Map();
 
 export function invalidateCatalogCache(subAdminId) {
   if (subAdminId) {
-    catalogCache.delete(subAdminId.toString());
+    const sid = subAdminId.toString();
+    const prefix = `${sid}_`;
+    for (const key of catalogCache.keys()) {
+      if (key === sid || key.startsWith(prefix)) {
+        catalogCache.delete(key);
+      }
+    }
     invalidatePublicCatalogCache(subAdminId);
   }
 }
@@ -26,12 +32,12 @@ router.get("/", async (req, res, next) => {
     const limit = parseInt(req.query.limit) || 15;
     const type = req.query.type; // 'categories', 'menu-items', or 'banners'
     const search = req.query.search || "";
-    const cacheKey = req.user.id.toString();
+    const cacheKey = `${req.user.id}_${type || 'full'}_${page}_${limit}`;
 
-    // Fast cache hit for full catalog query
-    if (!type && page === 1 && !search) {
+    // Fast cache hit for queries without search filter
+    if (!search) {
       const cached = catalogCache.get(cacheKey);
-      if (cached && (Date.now() - cached.timestamp < 30000)) {
+      if (cached && (Date.now() - cached.timestamp < 60000)) {
         res.setHeader("X-Cache", "HIT");
         return res.json(cached.data);
       }
@@ -78,7 +84,12 @@ router.get("/", async (req, res, next) => {
         return res.status(400).json({ message: "Invalid type parameter" });
       }
 
-      return res.json({ [type]: items });
+      const responseData = { [type]: items };
+      if (!search) {
+        catalogCache.set(cacheKey, { timestamp: Date.now(), data: responseData });
+      }
+      res.setHeader("X-Cache", "MISS");
+      return res.json(responseData);
     }
 
     const [categories, menuItems, banners] = await Promise.all([
@@ -88,7 +99,9 @@ router.get("/", async (req, res, next) => {
     ]);
 
     const catalogData = { categories, menuItems, banners };
-    catalogCache.set(cacheKey, { timestamp: Date.now(), data: catalogData });
+    if (!search) {
+      catalogCache.set(cacheKey, { timestamp: Date.now(), data: catalogData });
+    }
     res.setHeader("X-Cache", "MISS");
 
     res.json(catalogData);
@@ -159,8 +172,14 @@ router.delete("/categories/:id", async (req, res, next) => {
       return res.status(404).json({ message: "Category not found" });
     }
 
+    const itemCount = await MenuItem.count({ where: { categoryId: req.params.id, subAdminId: req.user.id } });
+    if (itemCount > 0) {
+      return res.status(400).json({ 
+        message: `Cannot delete category "${category.name}" because it still contains ${itemCount} menu item(s). Please move or delete the items first.` 
+      });
+    }
+
     await Category.destroy({ where: { id: req.params.id, subAdminId: req.user.id } });
-    await MenuItem.destroy({ where: { categoryId: req.params.id, subAdminId: req.user.id } });
 
     invalidateCatalogCache(req.user.id);
     if (req.io) {

@@ -1,4 +1,5 @@
 import { Router } from "express";
+import bcrypt from "bcrypt";
 import { requireAuth } from "../middleware/auth.js";
 import { SubAdmin } from "../models/SubAdmin.js";
 import { Order } from "../models/Order.js";
@@ -49,7 +50,16 @@ router.post("/", async (req, res, next) => {
 
 router.post("/:id", async (req, res, next) => {
   try {
-    const [updatedCount] = await SubAdmin.update(req.body, {
+    const updateData = { ...req.body };
+    if (updateData.password) {
+      if (typeof updateData.password === "string" && updateData.password.trim().length > 0) {
+        updateData.password = await bcrypt.hash(updateData.password.trim(), 10);
+      } else {
+        delete updateData.password;
+      }
+    }
+
+    const [updatedCount] = await SubAdmin.update(updateData, {
       where: { id: req.params.id }
     });
 

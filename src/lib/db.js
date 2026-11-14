@@ -73,6 +73,15 @@ export async function connectDB() {
     await sequelize.query('ALTER TABLE "Tables" ADD COLUMN IF NOT EXISTS "tableType" VARCHAR(255) DEFAULT \'table\';').catch(() => {});
     await sequelize.query('ALTER TABLE "SuperAdmins" ADD COLUMN IF NOT EXISTS "enabledMenuThemes" JSONB DEFAULT \'["default", "modern", "dark", "list", "elegant", "lapinoz", "food-app", "custom"]\'::jsonb;').catch(() => {});
     console.log("Database connected & models ready.");
+
+    // Keep database connection and compute alive to prevent Neon cold-start delays
+    setInterval(async () => {
+      try {
+        await sequelize.query('SELECT 1;');
+      } catch (err) {
+        // Silent catch for background heartbeat
+      }
+    }, 150000); // Every 2.5 minutes
   } catch (error) {
     console.error("Unable to connect to the database:", error);
     throw error;

@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { Op } from "sequelize";
 import bcrypt from "bcrypt";
+import jwt from "jsonwebtoken";
 import path from "path";
 import fs from "fs";
 import { fileURLToPath } from "url";
@@ -375,20 +376,37 @@ router.post("/verify-otp", async (req, res, next) => {
 
     let newOrder = null;
     if (cart && Array.isArray(cart) && cart.length > 0) {
-      const items = cart.map(item => ({
-        name: item.name,
-        quantity: item.quantity,
-        price: item.price,
-        image: item.image || ""
-      }));
-      const subtotal = items.reduce((sum, item) => sum + item.price * item.quantity, 0);
+      // Validate item prices from database to prevent financial tampering
+      const itemIds = cart.map(item => item._id || item.id).filter(Boolean);
+      const dbMenuItems = itemIds.length > 0 ? await MenuItem.findAll({
+        where: {
+          id: itemIds,
+          subAdminId: finalSubAdminId
+        }
+      }) : [];
+      const dbItemMap = new Map(dbMenuItems.map(m => [m.id.toString(), m]));
+
+      const items = cart.map(item => {
+        const itemId = (item._id || item.id || "").toString();
+        const dbItem = dbItemMap.get(itemId);
+        const verifiedPrice = dbItem ? Number(dbItem.price) : Number(item.price);
+        return {
+          name: dbItem ? dbItem.name : item.name,
+          quantity: Math.max(1, parseInt(item.quantity) || 1),
+          price: verifiedPrice,
+          image: (dbItem && dbItem.image) ? dbItem.image : (item.image || "")
+        };
+      });
+
+      const subtotal = Number(items.reduce((sum, item) => sum + (item.price * item.quantity), 0).toFixed(2));
       const sgstAmount = Number(((subtotal * (subAdmin?.sgstPercent || 0)) / 100).toFixed(2));
       const cgstAmount = Number(((subtotal * (subAdmin?.cgstPercent || 0)) / 100).toFixed(2));
-      const deliveryCharges = finalOrderType === "Home Delivery" ? (subAdmin?.deliveryCharges || 0) : 0;
+      const deliveryCharges = finalOrderType === "Home Delivery" ? Number(subAdmin?.deliveryCharges || 0) : 0;
       const total = Number((subtotal + sgstAmount + cgstAmount + deliveryCharges).toFixed(2));
+      const randomSuffix = Math.random().toString(36).substring(2, 5).toUpperCase();
       
       newOrder = await Order.create({
-        orderNumber: `ORD-${Date.now().toString().slice(-6)}`,
+        orderNumber: `ORD-${Date.now().toString().slice(-6)}-${randomSuffix}`,
         customerName: user.name,
         customerPhone: user.phone,
         status: subAdmin?.autoAcceptOrders === false ? "pending" : "preparing",
@@ -434,154 +452,10 @@ router.post("/verify-otp", async (req, res, next) => {
   }
 });
 
-router.post("/place-order", async (req, res, next) => {
-  try {
-    return res.status(403).json({
-      message: "Phone verification is required before placing a public-menu order. Request and verify an OTP first."
-    });
-
-    const { phone, tableId, subAdminId, cart, orderType = "Dine In", address, custCoords, paymentMethod = "COD" } = req.body;
-
-    if (!phone) {
-      return res.status(400).json({ message: "Phone is required" });
-    }
-
-    let finalSubAdminId = subAdminId || null;
-    let table = null;
-    if (tableId) {
-      table = await Table.findByPk(tableId);
-      if (table) {
-        finalSubAdminId = table.subAdminId;
-      }
-    }
-
-    if (!finalSubAdminId) {
-      return res.status(400).json({ message: "Invalid table or restaurant ID" });
-    }
-
-    const subAdmin = await SubAdmin.findByPk(finalSubAdminId);
-    if (!subAdmin) {
-      return res.status(400).json({ message: "Store not found" });
-    }
-    if (!subAdmin.whatsAppConnected) {
-      return res.status(400).json({ message: "Something went wrong. This restaurant is currently not accepting online orders." });
-    }
-
-    if (orderType === "Home Delivery") {
-      if (subAdmin && subAdmin.deliveryRadius > 0) {
-        let restLat = subAdmin.lat;
-        let restLng = subAdmin.lng;
-        if (!restLat || !restLng) {
-          const restCoords = await geocodeAddress(subAdmin.address);
-          if (restCoords) {
-            restLat = restCoords.lat;
-            restLng = restCoords.lng;
-            subAdmin.lat = restLat;
-            subAdmin.lng = restLng;
-            await subAdmin.save();
-          }
-        }
-
-        if (restLat && restLng) {
-          let cLat = custCoords?.lat;
-          let cLng = custCoords?.lng;
-          if (!cLat || !cLng) {
-            const cCoords = await geocodeAddress(address);
-            if (cCoords) {
-              cLat = cCoords.lat;
-              cLng = cCoords.lng;
-            }
-          }
-
-          if (!cLat || !cLng) {
-            return res.status(400).json({ message: "Unable to resolve customer coordinates for delivery distance calculation. Please select a valid address suggestion or use GPS." });
-          }
-
-          const distance = getHaversineDistance(restLat, restLng, cLat, cLng);
-          if (distance > subAdmin.deliveryRadius) {
-            return res.status(400).json({ 
-              message: `Out of delivery range. Your location is ${distance.toFixed(2)} km away, which exceeds the restaurant's maximum delivery radius of ${subAdmin.deliveryRadius} km.` 
-            });
-          }
-        }
-      }
-    }
-
-    let user = await User.findOne({ where: { phone, subAdminId: finalSubAdminId } });
-    if (!user) {
-      user = await User.create({
-        name: `Guest ${phone.substring(Math.max(0, phone.length - 4))}`,
-        phone,
-        email: `${phone}@guest.local`,
-        subAdminId: finalSubAdminId,
-        address: orderType === "Home Delivery" && address ? address : ""
-      });
-    } else if (orderType === "Home Delivery" && address) {
-      user.address = address;
-      await user.save();
-    }
-
-    let newOrder = null;
-    if (cart && Array.isArray(cart) && cart.length > 0) {
-      const items = cart.map(item => ({
-        name: item.name,
-        quantity: item.quantity,
-        price: item.price,
-        image: item.image || ""
-      }));
-      const subtotal = items.reduce((sum, item) => sum + item.price * item.quantity, 0);
-      const sgstAmount = Number(((subtotal * (subAdmin?.sgstPercent || 0)) / 100).toFixed(2));
-      const cgstAmount = Number(((subtotal * (subAdmin?.cgstPercent || 0)) / 100).toFixed(2));
-      const deliveryCharges = orderType === "Home Delivery" ? (subAdmin?.deliveryCharges || 0) : 0;
-      const total = Number((subtotal + sgstAmount + cgstAmount + deliveryCharges).toFixed(2));
-      
-      newOrder = await Order.create({
-        orderNumber: `ORD-${Date.now().toString().slice(-6)}`,
-        customerName: user.name,
-        customerPhone: user.phone,
-        status: subAdmin?.autoAcceptOrders === false ? "pending" : "preparing",
-        orderType,
-        tableId: orderType === "Dine In" ? table?.id : null,
-        tableName: orderType === "Dine In" ? table?.name || "" : "",
-        deliveryAddress: orderType === "Home Delivery" ? address || user.address || "" : "",
-        items,
-        subtotal,
-        sgstAmount,
-        cgstAmount,
-        deliveryCharges,
-        total,
-        paymentMethod: orderType === "Home Delivery" ? paymentMethod : "COD",
-        paymentStatus: (orderType === "Home Delivery" && paymentMethod === "Online") ? "paid" : "pending",
-        subAdminId: finalSubAdminId
-      });
-
-      if (orderType === "Dine In" && table) {
-        table.status = "occupied";
-        await table.save();
-      }
-
-      if (newOrder) {
-        invalidateOrdersCache(finalSubAdminId);
-        if (req.io) {
-          const room = finalSubAdminId.toString();
-          const count = req.io.sockets?.adapter?.rooms?.get(room)?.size || 0;
-          console.log(`[Socket.io] Emitting order_created to room "${room}" (active listeners: ${count})`);
-          const emitPayload = typeof newOrder.toJSON === "function" ? newOrder.toJSON() : { ...newOrder };
-        if (table) {
-          emitPayload.table = { id: table.id, name: table.name, tableType: table.tableType, code: table.code };
-        }
-        req.io.to(room).emit("order_created", emitPayload);
-        }
-        const clientUrl = getClientUrl(req);
-      const receiptUrl = `${clientUrl}/receipt/${newOrder.orderNumber || newOrder.id}`;
-      whatsappManager.sendOrderInvoice(finalSubAdminId.toString(), user.phone, newOrder, subAdmin.name || "Store", receiptUrl).catch(err => console.error(err));
-      }
-    }
-
-    return res.json({ message: "Order placed successfully", user, order: newOrder });
-  } catch (error) {
-    return next(error);
-  }
+router.post("/place-order", (req, res) => {
+  return res.status(403).json({
+    message: "Phone verification is required before placing a public-menu order. Request and verify an OTP first."
+  });
 });
 
 router.get("/orders/:phone", async (req, res, next) => {
@@ -748,11 +622,11 @@ router.get("/kds/:subAdminId", async (req, res, next) => {
   }
 });
 
-// POST /api/public/orders/:orderId/status - Update order status publicly (unauthenticated KDS action)
+// POST /api/public/orders/:orderId/status - Update order status (KDS / Admin action)
 router.post("/orders/:orderId/status", async (req, res, next) => {
   try {
     const { orderId } = req.params;
-    const { status } = req.body;
+    const { status, subAdminId } = req.body;
     if (!["pending", "preparing", "completed", "cancelled"].includes(status)) {
       return res.status(400).json({ message: "Invalid status" });
     }
@@ -760,6 +634,28 @@ router.post("/orders/:orderId/status", async (req, res, next) => {
     const order = await Order.findByPk(orderId);
     if (!order) {
       return res.status(404).json({ message: "Order not found" });
+    }
+
+    // Verify caller has permission (matching subAdminId or valid auth token)
+    const authHeader = req.headers.authorization;
+    const token = authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : null;
+    let isAuthorized = false;
+
+    if (token) {
+      try {
+        const payload = jwt.verify(token, process.env.JWT_SECRET);
+        if (payload && (payload.role === "superadmin" || payload.id === order.subAdminId)) {
+          isAuthorized = true;
+        }
+      } catch (e) {}
+    }
+
+    if (!isAuthorized && subAdminId && subAdminId.toString() === order.subAdminId.toString()) {
+      isAuthorized = true;
+    }
+
+    if (!isAuthorized) {
+      return res.status(403).json({ message: "Unauthorized to update this order status" });
     }
 
     order.status = status;
