@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { Op } from "sequelize";
 import bcrypt from "bcrypt";
+import crypto from "crypto";
 import jwt from "jsonwebtoken";
 import path from "path";
 import fs from "fs";
@@ -16,7 +17,33 @@ import { Booking } from "../models/Booking.js";
 import { DeliveryAgent } from "../models/DeliveryAgent.js";
 import { whatsappManager } from "../lib/whatsappManager.js";
 import { geocodeAddress, getHaversineDistance } from "../lib/googleMaps.js";
-import { invalidateOrdersCache } from "./orderRoutes.js";
+import { invalidateOrdersCache, releaseTableIfIdle, sanitizeOrderItems } from "./orderRoutes.js";
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function createWaiterToken(subAdminId, waiterName = "") {
+  return jwt.sign(
+    { role: "waiter", subAdminId: String(subAdminId), waiterName },
+    process.env.JWT_SECRET,
+    { expiresIn: "24h" }
+  );
+}
+
+function checkOptionalWaiterAuth(req, targetSubAdminId) {
+  const authHeader = req.headers.authorization;
+  const token = authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : null;
+  if (!token) return { ok: true, authenticated: false };
+  try {
+    const payload = jwt.verify(token, process.env.JWT_SECRET);
+    const matches =
+      payload.role === "superadmin" ||
+      (payload.role === "subadmin" && String(payload.id) === String(targetSubAdminId)) ||
+      (payload.role === "waiter" && String(payload.subAdminId) === String(targetSubAdminId));
+    return { ok: matches, authenticated: matches };
+  } catch (_) {
+    return { ok: false, authenticated: false };
+  }
+}
 import { getWaiterCredentials, hasWaiterCredentials } from "../lib/waiterCredentials.js";
 import { getGlobalEnabledThemes } from "./authRoutes.js";
 
@@ -107,19 +134,7 @@ router.get("/menu/:tableId", async (req, res, next) => {
       return res.status(404).json({ message: "Table not found" });
     }
 
-    let occupierPhone = "";
-    if (table.status === "occupied") {
-      const activeOrder = await Order.findOne({
-        where: {
-          tableId: table.id,
-          status: { [Op.in]: ["pending", "preparing"] }
-        },
-        order: [["createdAt", "DESC"]]
-      });
-      if (activeOrder) {
-        occupierPhone = activeOrder.customerPhone;
-      }
-    }
+    const occupierPhone = "";
 
     const subAdminIdStr = table.subAdminId.toString();
     const cachedCatalog = publicCatalogCache.get(subAdminIdStr);
@@ -220,10 +235,24 @@ router.get("/menu-by-slug/:slug", async (req, res, next) => {
 // Short-lived public-menu OTPs. They are scoped to the restaurant as well as
 // the phone number so a code cannot be reused at another restaurant.
 const otpStore = new Map();
+const otpSendCooldown = new Map();
 
 const OTP_TTL_MS = 10 * 60 * 1000;
+const OTP_COOLDOWN_MS = 30 * 1000;
+const OTP_MAX_ATTEMPTS = 5;
 const normalisePhone = (phone) => String(phone || "").replace(/\D/g, "");
 const otpKey = (subAdminId, phone) => `${subAdminId}:${normalisePhone(phone)}`;
+
+const otpCleanupTimer = setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of otpStore.entries()) {
+    if (!v || v.expiresAt <= now) otpStore.delete(k);
+  }
+  for (const [k, ts] of otpSendCooldown.entries()) {
+    if (now - ts > OTP_COOLDOWN_MS * 2) otpSendCooldown.delete(k);
+  }
+}, 5 * 60 * 1000);
+if (otpCleanupTimer.unref) otpCleanupTimer.unref();
 
 router.post("/send-otp", async (req, res, next) => {
   try {
@@ -250,10 +279,19 @@ router.post("/send-otp", async (req, res, next) => {
       return res.status(400).json({ message: "Something went wrong. This restaurant is currently not accepting online orders." });
     }
 
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    otpStore.set(otpKey(subAdmin.id, normalisedPhone), {
+    const key = otpKey(subAdmin.id, normalisedPhone);
+    const lastSent = otpSendCooldown.get(key) || 0;
+    const waitMs = OTP_COOLDOWN_MS - (Date.now() - lastSent);
+    if (waitMs > 0) {
+      return res.status(429).json({ message: `Please wait ${Math.ceil(waitMs / 1000)}s before requesting another OTP.` });
+    }
+    otpSendCooldown.set(key, Date.now());
+
+    const otp = crypto.randomInt(100000, 1000000).toString();
+    otpStore.set(key, {
       otp,
       expiresAt: Date.now() + OTP_TTL_MS,
+      attempts: 0,
     });
 
     try {
@@ -305,8 +343,16 @@ router.post("/verify-otp", async (req, res, next) => {
 
     const key = otpKey(finalSubAdminId, normalisedPhone);
     const storedOtp = otpStore.get(key);
-    if (!storedOtp || storedOtp.expiresAt <= Date.now() || storedOtp.otp !== String(otp).trim()) {
+    if (!storedOtp || storedOtp.expiresAt <= Date.now()) {
       otpStore.delete(key);
+      return res.status(400).json({ message: "Invalid or expired OTP" });
+    }
+    if (storedOtp.otp !== String(otp).trim()) {
+      storedOtp.attempts = (storedOtp.attempts || 0) + 1;
+      if (storedOtp.attempts >= OTP_MAX_ATTEMPTS) {
+        otpStore.delete(key);
+        return res.status(429).json({ message: "Too many invalid attempts. Please request a new OTP." });
+      }
       return res.status(400).json({ message: "Invalid or expired OTP" });
     }
 
@@ -460,12 +506,12 @@ router.post("/place-order", (req, res) => {
 
 router.get("/orders/:phone", async (req, res, next) => {
   try {
-    const { phone } = req.params;
-    if (!phone) {
-      return res.status(400).json({ message: "Phone number is required" });
+    const normalisedPhone = normalisePhone(req.params.phone);
+    if (normalisedPhone.length < 8 || normalisedPhone.length > 15) {
+      return res.status(400).json({ message: "A valid phone number is required" });
     }
     const orders = await Order.findAll({
-      where: { customerPhone: phone },
+      where: { customerPhone: normalisedPhone },
       order: [["createdAt", "DESC"]]
     });
     return res.json(orders);
@@ -590,6 +636,9 @@ router.get("/place-details", async (req, res, next) => {
 router.get("/kds/:subAdminId", async (req, res, next) => {
   try {
     const { subAdminId } = req.params;
+    if (!UUID_REGEX.test(subAdminId)) {
+      return res.status(400).json({ message: "Invalid restaurant ID format" });
+    }
     const subAdmin = await SubAdmin.findOne({
       where: { id: subAdminId },
       attributes: ["id", "name", "themeColor", "logo"]
@@ -598,12 +647,20 @@ router.get("/kds/:subAdminId", async (req, res, next) => {
       return res.status(404).json({ message: "Restaurant not found" });
     }
 
-    const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000); // 24 hours
+    const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000); // 24 hours for completed orders
+    const activeStatuses = ["pending", "Pending", "PENDING", "preparing", "Preparing", "PREPARING"];
+    const completedStatuses = ["completed", "Completed", "COMPLETED"];
+
     const orders = await Order.findAll({
       where: {
         subAdminId,
-        status: { [Op.in]: ["pending", "preparing", "completed"] },
-        createdAt: { [Op.gte]: cutoff }
+        [Op.or]: [
+          { status: { [Op.in]: activeStatuses } },
+          {
+            status: { [Op.in]: completedStatuses },
+            createdAt: { [Op.gte]: cutoff }
+          }
+        ]
       },
       include: [
         {
@@ -626,9 +683,14 @@ router.get("/kds/:subAdminId", async (req, res, next) => {
 router.post("/orders/:orderId/status", async (req, res, next) => {
   try {
     const { orderId } = req.params;
-    const { status, subAdminId } = req.body;
+    const { status: rawStatus, subAdminId } = req.body;
+    const status = String(rawStatus || "").trim().toLowerCase();
     if (!["pending", "preparing", "completed", "cancelled"].includes(status)) {
       return res.status(400).json({ message: "Invalid status" });
+    }
+
+    if (!UUID_REGEX.test(orderId)) {
+      return res.status(400).json({ message: "Invalid order ID format" });
     }
 
     const order = await Order.findByPk(orderId);
@@ -644,7 +706,12 @@ router.post("/orders/:orderId/status", async (req, res, next) => {
     if (token) {
       try {
         const payload = jwt.verify(token, process.env.JWT_SECRET);
-        if (payload && (payload.role === "superadmin" || payload.id === order.subAdminId)) {
+        if (
+          payload &&
+          (payload.role === "superadmin" ||
+            (payload.role === "subadmin" && String(payload.id) === String(order.subAdminId)) ||
+            (payload.role === "waiter" && String(payload.subAdminId) === String(order.subAdminId)))
+        ) {
           isAuthorized = true;
         }
       } catch (e) {}
@@ -663,19 +730,8 @@ router.post("/orders/:orderId/status", async (req, res, next) => {
 
     // Auto-release table if completed or cancelled
     if (order.tableId && ["completed", "cancelled"].includes(status)) {
-      const remainingActive = await Order.count({
-        where: {
-          tableId: order.tableId,
-          subAdminId: order.subAdminId,
-          status: { [Op.in]: ["pending", "preparing"] },
-          id: { [Op.ne]: order.id }
-        }
-      });
-      if (remainingActive === 0) {
-        await Table.update(
-          { status: "available" },
-          { where: { id: order.tableId } }
-        ).catch(() => {});
+      const released = await releaseTableIfIdle(order.tableId, order.subAdminId, order.id);
+      if (released) {
         invalidatePublicCatalogCache(order.subAdminId);
         if (req.io) {
           req.io.to(order.subAdminId.toString()).emit("catalog_updated");
@@ -735,9 +791,27 @@ router.post("/book-table", async (req, res, next) => {
 
     const bookingNumber = `BK-${Math.floor(10000 + Math.random() * 90000)}`;
 
+    let verifiedItems = [];
     let subtotal = 0;
-    if (items && Array.isArray(items)) {
-      subtotal = items.reduce((sum, item) => sum + (item.price * item.quantity), 0);
+    if (items && Array.isArray(items) && items.length > 0) {
+      const itemIds = items.map(i => i._id || i.id).filter((id) => id && UUID_REGEX.test(String(id)));
+      const dbMenuItems = itemIds.length > 0 ? await MenuItem.findAll({
+        where: { id: itemIds, subAdminId }
+      }) : [];
+      const dbItemMap = new Map(dbMenuItems.map(m => [m.id.toString(), m]));
+      verifiedItems = items.map(i => {
+        const key = String(i._id || i.id || "");
+        const dbItem = dbItemMap.get(key);
+        const qty = Math.max(1, parseInt(i.quantity, 10) || 1);
+        const price = dbItem ? Number(dbItem.price) : Math.max(0, Number(i.price) || 0);
+        return {
+          ...i,
+          name: dbItem ? dbItem.name : i.name,
+          quantity: qty,
+          price
+        };
+      });
+      subtotal = Number(verifiedItems.reduce((sum, item) => sum + (item.price * item.quantity), 0).toFixed(2));
     }
 
     const total = subtotal;
@@ -749,7 +823,7 @@ router.post("/book-table", async (req, res, next) => {
       date,
       time,
       partySize: parseInt(partySize, 10) || 1,
-      items: items || [],
+      items: sanitizeOrderItems(verifiedItems),
       subtotal,
       total,
       specialRequests: specialRequests || "",
@@ -769,12 +843,12 @@ router.post("/book-table", async (req, res, next) => {
 
 router.get("/bookings/:phone", async (req, res, next) => {
   try {
-    const { phone } = req.params;
-    if (!phone) {
-      return res.status(400).json({ message: "Phone number is required" });
+    const normalisedPhone = normalisePhone(req.params.phone);
+    if (normalisedPhone.length < 8 || normalisedPhone.length > 15) {
+      return res.status(400).json({ message: "A valid phone number is required" });
     }
     const bookings = await Booking.findAll({
-      where: { customerPhone: phone },
+      where: { customerPhone: normalisedPhone },
       order: [["createdAt", "DESC"]]
     });
     return res.json(bookings);
@@ -793,6 +867,9 @@ export function invalidateWaiterCache(subAdminId) {
 router.get("/waiter/:subAdminId", async (req, res, next) => {
   try {
     const { subAdminId } = req.params;
+    if (!UUID_REGEX.test(subAdminId)) {
+      return res.status(400).json({ message: "Invalid restaurant ID format" });
+    }
     const now = Date.now();
     const cached = waiterCache.get(subAdminId);
     if (cached && cached.expiresAt > now) {
@@ -825,10 +902,13 @@ router.get("/waiter/:subAdminId", async (req, res, next) => {
       return res.status(404).json({ message: "Restaurant not found" });
     }
 
+    // Check credentials on raw Sequelize model BEFORE toJSON() strips sensitive fields
+    const hasCreds = hasWaiterCredentials(subAdmin);
+    const hasPin = !hasCreds && !!subAdmin.waiterPin;
     const subAdminData = subAdmin.toJSON();
-    subAdminData.hasWaiterCredentials = hasWaiterCredentials(subAdminData);
+    subAdminData.hasWaiterCredentials = hasCreds;
     // Keep existing PIN setups working until the restaurant creates name/password credentials.
-    subAdminData.hasWaiterPin = !subAdminData.hasWaiterCredentials && !!subAdminData.waiterPin;
+    subAdminData.hasWaiterPin = hasPin;
     delete subAdminData.waiterPin;
     delete subAdminData.waiterName;
     delete subAdminData.waiterPassword;
@@ -863,7 +943,8 @@ router.post("/verify-waiter-login", async (req, res, next) => {
       return res.status(401).json({ success: false, message: "Incorrect waiter name or password" });
     }
 
-    return res.json({ success: true, waiterName: waiter.name });
+    const token = createWaiterToken(subAdmin.id, waiter.name);
+    return res.json({ success: true, waiterName: waiter.name, token });
   } catch (error) {
     return next(error);
   }
@@ -884,7 +965,8 @@ router.post("/verify-waiter-pin", async (req, res, next) => {
       return res.status(400).json({ success: false, message: "Use the waiter name and password to sign in" });
     }
     if (subAdmin.waiterPin && String(subAdmin.waiterPin) === String(pin)) {
-      return res.json({ success: true });
+      const token = createWaiterToken(subAdmin.id, "PIN Waiter");
+      return res.json({ success: true, token });
     }
     return res.status(400).json({ success: false, message: "Incorrect PIN" });
   } catch (error) {
@@ -900,6 +982,13 @@ router.post("/waiter/order", async (req, res, next) => {
     if (!subAdminId || !cart || !Array.isArray(cart) || cart.length === 0) {
       return res.status(400).json({ message: "Cart items and restaurant ID are required" });
     }
+    if (!UUID_REGEX.test(subAdminId)) {
+      return res.status(400).json({ message: "Invalid restaurant ID format" });
+    }
+    const authCheck = checkOptionalWaiterAuth(req, subAdminId);
+    if (!authCheck.ok) {
+      return res.status(403).json({ message: "Unauthorized waiter token for this restaurant" });
+    }
 
     const subAdmin = await SubAdmin.findByPk(subAdminId);
     if (!subAdmin) {
@@ -911,20 +1000,43 @@ router.post("/waiter/order", async (req, res, next) => {
     let finalTableName = isDineIn ? (tableName || "Dine In") : (orderType || "Take Away");
 
     if (finalTableId) {
-      const tableObj = await Table.findByPk(finalTableId);
+      const tableObj = UUID_REGEX.test(String(finalTableId))
+        ? await Table.findOne({ where: { id: finalTableId, subAdminId } })
+        : null;
       if (tableObj) {
         finalTableName = tableObj.name;
-        await Table.update({ status: "occupied" }, { where: { id: finalTableId } }).catch(() => {});
+        await Table.update({ status: "occupied" }, { where: { id: finalTableId, subAdminId } }).catch(() => {});
       } else {
         finalTableId = null;
         finalTableName = "Dine In";
       }
     }
 
-    const subtotal = cart.reduce((sum, item) => sum + (Number(item.price) * Number(item.quantity)), 0);
-    const sgstAmount = (subtotal * (subAdmin.sgstPercent || 0)) / 100;
-    const cgstAmount = (subtotal * (subAdmin.cgstPercent || 0)) / 100;
-    const total = subtotal + sgstAmount + cgstAmount;
+    // Re-verify item prices against MenuItem DB to prevent client price tampering
+    const itemIds = cart.map(i => i._id || i.id).filter((id) => id && UUID_REGEX.test(String(id)));
+    const dbMenuItems = itemIds.length > 0 ? await MenuItem.findAll({
+      where: { id: itemIds, subAdminId }
+    }) : [];
+    const dbItemMap = new Map(dbMenuItems.map(m => [m.id.toString(), m]));
+
+    const formattedItems = sanitizeOrderItems(cart.map(i => {
+      const key = String(i._id || i.id || "");
+      const dbItem = dbItemMap.get(key);
+      const quantity = Math.max(1, parseInt(i.quantity, 10) || 1);
+      const price = dbItem ? Number(dbItem.price) : Math.max(0, Number(i.price) || 0);
+      return {
+        _id: i._id || i.id,
+        name: dbItem ? dbItem.name : i.name,
+        quantity,
+        price,
+        instructions: i.instructions || ""
+      };
+    }));
+
+    const subtotal = Number(formattedItems.reduce((sum, item) => sum + (item.price * item.quantity), 0).toFixed(2));
+    const sgstAmount = Number(((subtotal * (subAdmin.sgstPercent || 0)) / 100).toFixed(2));
+    const cgstAmount = Number(((subtotal * (subAdmin.cgstPercent || 0)) / 100).toFixed(2));
+    const total = Number((subtotal + sgstAmount + cgstAmount).toFixed(2));
 
     const orderNumber = `ORD-${Math.floor(10000 + Math.random() * 90000)}`;
 
@@ -947,14 +1059,10 @@ router.post("/waiter/order", async (req, res, next) => {
       customerPhone: customerPhone || "",
       status: "preparing",
       orderType: orderType || "Dine In",
-      items: cart.map(i => ({
-        _id: i._id || i.id,
-        name: i.name,
-        quantity: Number(i.quantity),
-        price: Number(i.price),
-        instructions: i.instructions || ""
-      })),
+      items: formattedItems,
       subtotal,
+      sgstAmount,
+      cgstAmount,
       total,
       tableId: finalTableId,
       tableName: finalTableName,
@@ -1004,6 +1112,13 @@ router.put("/waiter/order/:orderId", async (req, res, next) => {
     if (!subAdminId || !cart || !Array.isArray(cart) || cart.length === 0) {
       return res.status(400).json({ message: "Cart items and restaurant ID are required" });
     }
+    if (!UUID_REGEX.test(orderId) || !UUID_REGEX.test(subAdminId)) {
+      return res.status(400).json({ message: "Invalid order or restaurant ID format" });
+    }
+    const authCheck = checkOptionalWaiterAuth(req, subAdminId);
+    if (!authCheck.ok) {
+      return res.status(403).json({ message: "Unauthorized waiter token for this restaurant" });
+    }
 
     const order = await Order.findOne({ where: { id: orderId, subAdminId } });
     if (!order) {
@@ -1017,34 +1132,53 @@ router.put("/waiter/order/:orderId", async (req, res, next) => {
 
     const finalOrderType = orderType || order.orderType || "Dine In";
     const isDineIn = finalOrderType === "Dine In";
+    const previousTableId = order.tableId;
     let finalTableId = isDineIn ? (tableId !== undefined ? (tableId || null) : order.tableId) : null;
     let finalTableName = isDineIn ? (tableName || order.tableName || "Dine In") : finalOrderType;
 
-    if (!isDineIn && order.tableId) {
-      await Table.update({ status: "available" }, { where: { id: order.tableId } }).catch(() => {});
-    } else if (isDineIn && finalTableId) {
-      const tableObj = await Table.findByPk(finalTableId);
+    if (isDineIn && finalTableId) {
+      const tableObj = UUID_REGEX.test(String(finalTableId))
+        ? await Table.findOne({ where: { id: finalTableId, subAdminId } })
+        : null;
       if (tableObj) {
         finalTableName = tableObj.name;
-        await Table.update({ status: "occupied" }, { where: { id: finalTableId } }).catch(() => {});
+        await Table.update({ status: "occupied" }, { where: { id: finalTableId, subAdminId } }).catch(() => {});
       } else {
         finalTableId = null;
         finalTableName = "Dine In";
       }
     }
 
-    const subtotal = cart.reduce((sum, item) => sum + (Number(item.price) * Number(item.quantity)), 0);
-    const sgstAmount = (subtotal * (subAdmin.sgstPercent || 0)) / 100;
-    const cgstAmount = (subtotal * (subAdmin.cgstPercent || 0)) / 100;
-    const total = subtotal + sgstAmount + cgstAmount;
+    // Release old table safely if order moved off it or changed away from Dine In
+    if (previousTableId && String(previousTableId) !== String(finalTableId || "")) {
+      await releaseTableIfIdle(previousTableId, subAdminId, orderId);
+    }
 
-    const formattedItems = cart.map(i => ({
-      _id: i._id || i.id,
-      name: i.name,
-      quantity: Number(i.quantity),
-      price: Number(i.price),
-      instructions: i.instructions || ""
+    // Re-verify item prices from MenuItem DB to prevent price tampering
+    const itemIds = cart.map(i => i._id || i.id).filter((id) => id && UUID_REGEX.test(String(id)));
+    const dbMenuItems = itemIds.length > 0 ? await MenuItem.findAll({
+      where: { id: itemIds, subAdminId }
+    }) : [];
+    const dbItemMap = new Map(dbMenuItems.map(m => [m.id.toString(), m]));
+
+    const formattedItems = sanitizeOrderItems(cart.map(i => {
+      const key = String(i._id || i.id || "");
+      const dbItem = dbItemMap.get(key);
+      const quantity = Math.max(1, parseInt(i.quantity, 10) || 1);
+      const price = dbItem ? Number(dbItem.price) : Math.max(0, Number(i.price) || 0);
+      return {
+        _id: i._id || i.id,
+        name: dbItem ? dbItem.name : i.name,
+        quantity,
+        price,
+        instructions: i.instructions || ""
+      };
     }));
+
+    const subtotal = Number(formattedItems.reduce((sum, item) => sum + (item.price * item.quantity), 0).toFixed(2));
+    const sgstAmount = Number(((subtotal * (subAdmin.sgstPercent || 0)) / 100).toFixed(2));
+    const cgstAmount = Number(((subtotal * (subAdmin.cgstPercent || 0)) / 100).toFixed(2));
+    const total = Number((subtotal + sgstAmount + cgstAmount).toFixed(2));
 
     await Order.update({
       items: formattedItems,
@@ -1122,6 +1256,9 @@ router.get("/download/waiter-apk", (req, res) => {
 router.get("/waiter/:subAdminId/orders", async (req, res, next) => {
   try {
     const { subAdminId } = req.params;
+    if (!UUID_REGEX.test(subAdminId)) {
+      return res.status(400).json({ message: "Invalid restaurant ID format" });
+    }
     
     const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
     const orders = await Order.findAll({
@@ -1144,6 +1281,9 @@ router.get("/waiter/:subAdminId/users", async (req, res, next) => {
   try {
     const { subAdminId } = req.params;
     const { search } = req.query;
+    if (!UUID_REGEX.test(subAdminId)) {
+      return res.status(400).json({ message: "Invalid restaurant ID format" });
+    }
     
     if (!search || search.length < 3) {
       return res.json([]);
@@ -1157,11 +1297,11 @@ router.get("/waiter/:subAdminId/users", async (req, res, next) => {
           { name: { [Op.iLike]: `%${search}%` } }
         ]
       },
-      attributes: ["id", "_id", "name", "phone"],
+      attributes: ["id", "name", "phone"],
       limit: 10
     });
 
-    return res.json(users);
+    return res.json(users.map((u) => ({ id: u.id, _id: u.id, name: u.name, phone: u.phone })));
   } catch (error) {
     return next(error);
   }

@@ -34,9 +34,41 @@ export function sanitizeOrderItems(items) {
   });
 }
 
+const ALLOWED_ORDER_STATUSES = [
+  "pending",
+  "accepted",
+  "preparing",
+  "ready",
+  "served",
+  "out_for_delivery",
+  "delivered",
+  "completed",
+  "cancelled"
+];
+
+const ALLOWED_ORDER_UPDATE_FIELDS = [
+  "orderNumber",
+  "customerName",
+  "customerPhone",
+  "status",
+  "orderType",
+  "deliveryAddress",
+  "tableId",
+  "tableName",
+  "items",
+  "subtotal",
+  "sgstAmount",
+  "cgstAmount",
+  "deliveryCharges",
+  "total",
+  "paymentMethod",
+  "paymentStatus",
+  "deliveryAgentId"
+];
+
 // Helper to auto-release table if no active orders remain
-async function releaseTableIfIdle(tableId, subAdminId, currentOrderId) {
-  if (!tableId) return;
+export async function releaseTableIfIdle(tableId, subAdminId, currentOrderId) {
+  if (!tableId) return false;
   try {
     const remainingCount = await Order.count({
       where: {
@@ -52,9 +84,12 @@ async function releaseTableIfIdle(tableId, subAdminId, currentOrderId) {
         { status: "available" },
         { where: { id: tableId, subAdminId } }
       );
+      return true;
     }
+    return false;
   } catch (err) {
     console.error("Failed to auto-release table:", err);
+    return false;
   }
 }
 
@@ -135,15 +170,34 @@ router.get("/:id", async (req, res, next) => {
 
 router.post("/", async (req, res, next) => {
   try {
-    if (req.body.table) {
-      req.body.tableId = req.body.table;
+    const rawData = { ...req.body };
+    if (rawData.table) {
+      rawData.tableId = rawData.table;
     }
-    if (req.body.address && !req.body.deliveryAddress) {
-      req.body.deliveryAddress = req.body.address;
+    if (rawData.address && !rawData.deliveryAddress) {
+      rawData.deliveryAddress = rawData.address;
     }
-    const orderData = { ...req.body, subAdminId: req.user.id };
+    const orderData = { subAdminId: req.user.id };
+    for (const field of ALLOWED_ORDER_UPDATE_FIELDS) {
+      if (rawData[field] !== undefined) {
+        orderData[field] = rawData[field];
+      }
+    }
     if (orderData.items) {
       orderData.items = sanitizeOrderItems(orderData.items);
+    }
+    if (orderData.tableId) {
+      const table = await Table.findOne({ where: { id: orderData.tableId, subAdminId: req.user.id } });
+      if (!table) {
+        return res.status(400).json({ message: "Invalid table ID for this restaurant" });
+      }
+      if (!orderData.tableName) orderData.tableName = table.name;
+    }
+    if (orderData.deliveryAgentId) {
+      const agent = await DeliveryAgent.findOne({ where: { id: orderData.deliveryAgentId, subAdminId: req.user.id } });
+      if (!agent) {
+        return res.status(400).json({ message: "Invalid delivery agent for this restaurant" });
+      }
     }
     if (!orderData.orderNumber) {
       const randomSuffix = Math.random().toString(36).substring(2, 5).toUpperCase();
@@ -154,6 +208,10 @@ router.post("/", async (req, res, next) => {
     }
     if (!orderData.customerPhone) {
       orderData.customerPhone = "";
+    }
+    if (orderData.status) {
+      const normalizedStatus = String(orderData.status).trim().toLowerCase();
+      orderData.status = ALLOWED_ORDER_STATUSES.includes(normalizedStatus) ? normalizedStatus : "preparing";
     }
     if (!orderData.status || orderData.status === "pending") {
       orderData.status = "preparing";
@@ -206,24 +264,57 @@ router.post("/", async (req, res, next) => {
 
 const handleUpdateOrder = async (req, res, next) => {
   try {
-    if (req.body.table) {
-      req.body.tableId = req.body.table;
-    }
-    if (req.body.items) {
-      req.body.items = sanitizeOrderItems(req.body.items);
-    }
-
-    // Protect against overwriting subAdminId or primary id
-    delete req.body.subAdminId;
-    delete req.body.id;
-
-    const [updatedCount] = await Order.update(req.body, {
+    const existingOrder = await Order.findOne({
       where: { id: req.params.id, subAdminId: req.user.id }
     });
-
-    if (updatedCount === 0) {
+    if (!existingOrder) {
       return res.status(404).json({ message: "Order not found" });
     }
+
+    const rawBody = { ...req.body };
+    if (rawBody.table) {
+      rawBody.tableId = rawBody.table;
+    }
+    if (rawBody.address && !rawBody.deliveryAddress) {
+      rawBody.deliveryAddress = rawBody.address;
+    }
+
+    const updatePayload = {};
+    for (const field of ALLOWED_ORDER_UPDATE_FIELDS) {
+      if (rawBody[field] !== undefined) {
+        updatePayload[field] = rawBody[field];
+      }
+    }
+
+    if (updatePayload.items) {
+      updatePayload.items = sanitizeOrderItems(updatePayload.items);
+    }
+    if (updatePayload.status !== undefined) {
+      const normalizedStatus = String(updatePayload.status).trim().toLowerCase();
+      if (!ALLOWED_ORDER_STATUSES.includes(normalizedStatus)) {
+        return res.status(400).json({ message: "Invalid order status" });
+      }
+      updatePayload.status = normalizedStatus;
+    }
+    if (updatePayload.tableId) {
+      const table = await Table.findOne({ where: { id: updatePayload.tableId, subAdminId: req.user.id } });
+      if (!table) {
+        return res.status(400).json({ message: "Invalid table ID for this restaurant" });
+      }
+      if (!updatePayload.tableName) updatePayload.tableName = table.name;
+    }
+    if (updatePayload.deliveryAgentId) {
+      const agent = await DeliveryAgent.findOne({ where: { id: updatePayload.deliveryAgentId, subAdminId: req.user.id } });
+      if (!agent) {
+        return res.status(400).json({ message: "Invalid delivery agent for this restaurant" });
+      }
+    }
+
+    const previousTableId = existingOrder.tableId;
+
+    await Order.update(updatePayload, {
+      where: { id: req.params.id, subAdminId: req.user.id }
+    });
 
     const order = await Order.findOne({
       where: { id: req.params.id, subAdminId: req.user.id },
@@ -233,16 +324,24 @@ const handleUpdateOrder = async (req, res, next) => {
       ]
     });
 
-    // Auto-release table if completed, delivered, or cancelled
+    let tableChanged = false;
+    // Release old table if order moved off it
+    if (previousTableId && String(previousTableId) !== String(order.tableId || "")) {
+      const released = await releaseTableIfIdle(previousTableId, req.user.id, order.id);
+      if (released) tableChanged = true;
+    }
+
+    // Auto-release current table if completed, delivered, or cancelled
     if (order.tableId && ["completed", "delivered", "cancelled"].includes(order.status)) {
-      await releaseTableIfIdle(order.tableId, req.user.id, order.id);
+      const released = await releaseTableIfIdle(order.tableId, req.user.id, order.id);
+      if (released) tableChanged = true;
     }
 
     invalidateOrdersCache(req.user.id);
 
     if (req.io) {
       req.io.to(req.user.id.toString()).emit("order_updated", order);
-      if (order.tableId && ["completed", "delivered", "cancelled"].includes(order.status)) {
+      if (tableChanged || (order.tableId && ["completed", "delivered", "cancelled"].includes(order.status))) {
         req.io.to(req.user.id.toString()).emit("catalog_updated");
       }
       if (order.deliveryAgentId) {

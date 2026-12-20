@@ -3,6 +3,8 @@ import { Op } from "sequelize";
 import { requireAuth } from "../middleware/auth.js";
 import { DeliveryAgent } from "../models/DeliveryAgent.js";
 import { Order } from "../models/Order.js";
+import { Table } from "../models/Table.js";
+import { invalidateOrdersCache } from "./orderRoutes.js";
 
 const router = Router();
 
@@ -46,6 +48,22 @@ router.patch("/my-orders/:orderId/status", requireAuth(["delivery_agent"]), asyn
 
     order.status = status;
     await order.save();
+
+    if (status === "delivered" && order.tableId) {
+      const remaining = await Order.count({
+        where: {
+          tableId: order.tableId,
+          subAdminId: order.subAdminId,
+          status: { [Op.in]: ["pending", "preparing"] },
+          id: { [Op.ne]: order.id }
+        }
+      });
+      if (remaining === 0) {
+        await Table.update({ status: "available" }, { where: { id: order.tableId, subAdminId: order.subAdminId } }).catch(() => {});
+      }
+    }
+
+    invalidateOrdersCache(order.subAdminId);
 
     if (req.io) {
       req.io.to(order.subAdminId.toString()).emit("order_updated", order);
@@ -93,7 +111,7 @@ router.patch("/my-location", requireAuth(["delivery_agent"]), async (req, res, n
     await agent.update({ lastLat: lat, lastLng: lng });
 
     if (req.io) {
-      req.io.to(agent.subAdminId.toString()).emit("rider_moved", {
+      req.io.to(`admin:${agent.subAdminId.toString()}`).emit("rider_moved", {
         agentId: agent.id,
         lat,
         lng,

@@ -1,6 +1,7 @@
 import "dotenv/config";
 import cors from "cors";
 import express from "express";
+import jwt from "jsonwebtoken";
 import { connectDB } from "./lib/db.js";
 import { seedSuperAdmin } from "./lib/seedSuperAdmin.js";
 import authRoutes from "./routes/authRoutes.js";
@@ -25,8 +26,16 @@ const app = express();
 const port = process.env.PORT || 5000;
 const isVercel = Boolean(process.env.VERCEL);
 
+const allowedCorsOrigins = process.env.CORS_ORIGINS
+  ? process.env.CORS_ORIGINS.split(",").map((s) => s.trim()).filter(Boolean)
+  : null;
+const isOriginAllowed = (origin) => {
+  if (!origin || !allowedCorsOrigins || allowedCorsOrigins.length === 0) return true;
+  return allowedCorsOrigins.includes(origin);
+};
+
 const socketCors = {
-  origin: "*",
+  origin: allowedCorsOrigins || "*",
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
 };
 const createNoopIo = () => ({
@@ -47,7 +56,7 @@ if (!isVercel) {
     maxHttpBufferSize: 1e8, // 100 MB
     transports: ["polling", "websocket"],
     cors: {
-      origin: (origin, callback) => callback(null, true),
+      origin: (origin, callback) => callback(null, isOriginAllowed(origin)),
       methods: socketCors.methods,
       credentials: true
     },
@@ -60,13 +69,27 @@ if (!isVercel) {
     console.log(`[Socket.io] Connected: ${socket.id} from ${socket.handshake.address}`);
 
     socket.on("join", (roomId) => {
-      if (roomId) {
-        const idStr = String(roomId).trim();
-        socket.join(idStr);
-        if (idStr !== roomId) {
-          socket.join(roomId);
+      if (!roomId) return;
+      const idStr = String(roomId).trim();
+      // Disallow joining privileged admin:* rooms through the unauthenticated join event
+      if (!idStr || idStr.startsWith("admin:") || idStr.length > 100) return;
+      socket.join(idStr);
+      console.log(`[Socket.io] Socket ${socket.id} joined room: ${idStr}`);
+    });
+
+    socket.on("join_admin", (payload) => {
+      const token = typeof payload === "string" ? payload : payload?.token;
+      if (!token) return;
+      try {
+        const decoded = jwt.verify(token, process.env.JWT_SECRET);
+        if (decoded && (decoded.role === "subadmin" || decoded.role === "superadmin") && decoded.id) {
+          const adminRoom = `admin:${decoded.id}`;
+          socket.join(adminRoom);
+          socket.join(String(decoded.id));
+          console.log(`[Socket.io] Socket ${socket.id} joined admin room: ${adminRoom}`);
         }
-        console.log(`[Socket.io] Socket ${socket.id} joined room: ${idStr}`);
+      } catch (err) {
+        // Invalid token — do not join admin room
       }
     });
 
@@ -91,8 +114,7 @@ app.use((req, res, next) => {
 
 app.use(cors({
   origin: function (origin, callback) {
-    // Allow all origins
-    callback(null, true);
+    callback(null, isOriginAllowed(origin));
   },
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
   allowedHeaders: [

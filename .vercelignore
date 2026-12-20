@@ -2,3 +2,5 @@
 # Without this, Vercel strips dist/ from all packages (e.g. retry-as-promised/dist/)
 !node_modules/**/dist
 !node_modules/**/dist/**
+.local-db
+local-db.log

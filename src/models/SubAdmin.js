@@ -6,6 +6,22 @@ export class SubAdmin extends Model {
   async comparePassword(password) {
     return bcrypt.compare(password, this.password);
   }
+
+  toJSON() {
+    const values = { ...this.get() };
+    values._id = values.id;
+    delete values.password;
+    delete values.waiterPassword;
+    delete values.waiterPin;
+    delete values.resetPasswordOtp;
+    delete values.resetPasswordOtpExpires;
+    if (Array.isArray(values.waiters)) {
+      values.waiters = values.waiters
+        .filter((w) => w && w.name)
+        .map(({ name }) => ({ name }));
+    }
+    return values;
+  }
 }
 
 SubAdmin.init(

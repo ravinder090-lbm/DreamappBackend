@@ -76,13 +76,19 @@ router.get("/", async (req, res, next) => {
     // Map status distribution counts
     const statusDistribution = {
       pending: 0,
+      accepted: 0,
       preparing: 0,
+      ready: 0,
+      served: 0,
+      out_for_delivery: 0,
+      delivered: 0,
       completed: 0,
       cancelled: 0
     };
     allOrdersStatus.forEach((ord) => {
-      if (ord.status && statusDistribution[ord.status] !== undefined) {
-        statusDistribution[ord.status]++;
+      const key = String(ord.status || "").trim().toLowerCase();
+      if (key && statusDistribution[key] !== undefined) {
+        statusDistribution[key]++;
       }
     });
 

@@ -1,6 +1,10 @@
 import jwt from "jsonwebtoken";
 import net from "net";
+import os from "os";
+import crypto from "crypto";
+import dns from "dns/promises";
 import { Router } from "express";
+import { sequelize } from "../lib/db.js";
 import { SubAdmin } from "../models/SubAdmin.js";
 import { SuperAdmin } from "../models/SuperAdmin.js";
 import { SubscriptionPlan } from "../models/SubscriptionPlan.js";
@@ -16,6 +20,76 @@ import bcrypt from "bcrypt";
 import { getWaiterCredentials, hasWaiterCredentials, publicWaiterCredentials, waiterNameKey } from "../lib/waiterCredentials.js";
 
 const otpCache = new Map();
+const otpSendCooldown = new Map();
+const resetOtpAttempts = new Map();
+const OTP_SEND_COOLDOWN_MS = 30 * 1000;
+const OTP_MAX_ATTEMPTS = 5;
+
+function generateOtp() {
+  return crypto.randomInt(100000, 1000000).toString();
+}
+
+function checkOtpCooldown(key) {
+  const lastSent = otpSendCooldown.get(key) || 0;
+  const remainingMs = OTP_SEND_COOLDOWN_MS - (Date.now() - lastSent);
+  if (remainingMs > 0) {
+    return Math.ceil(remainingMs / 1000);
+  }
+  otpSendCooldown.set(key, Date.now());
+  return 0;
+}
+
+const cleanupAuthTimer = setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of otpCache.entries()) {
+    if (!v || v.expires < now) otpCache.delete(k);
+  }
+  for (const [k, ts] of otpSendCooldown.entries()) {
+    if (now - ts > OTP_SEND_COOLDOWN_MS * 2) otpSendCooldown.delete(k);
+  }
+}, 5 * 60 * 1000);
+if (cleanupAuthTimer.unref) cleanupAuthTimer.unref();
+
+const ALLOWED_PRINTER_PORTS = new Set([515, 631, 9100, 9101, 9102, 9103, 9104, 9105, 9106, 9107, 9108, 9109]);
+
+function isBlockedPrinterIp(ip) {
+  if (!ip) return true;
+  const normalized = ip.toLowerCase().replace(/^::ffff:/, "");
+  if (normalized === "::1" || normalized === "::" || normalized === "0.0.0.0") return true;
+  if (normalized.startsWith("127.") || normalized.startsWith("0.")) return true;
+  if (normalized.startsWith("169.254.") || normalized.startsWith("fe80:")) return true;
+  if (normalized.startsWith("fc") || normalized.startsWith("fd")) return false; // private ULA LAN IPv6
+  return false;
+}
+
+async function validatePrinterTarget(host, rawPort) {
+  const port = Number(rawPort) || 9100;
+  if (!ALLOWED_PRINTER_PORTS.has(port)) {
+    return { ok: false, message: `Port ${port} is not allowed for thermal printers. Use 9100-9109, 515, or 631.` };
+  }
+  const cleanHost = String(host || "").trim();
+  if (!cleanHost || cleanHost.length > 253) {
+    return { ok: false, message: "Invalid printer host" };
+  }
+  if (cleanHost.toLowerCase() === "localhost") {
+    return { ok: false, message: "Loopback host is not allowed for network printers." };
+  }
+  if (net.isIP(cleanHost)) {
+    if (isBlockedPrinterIp(cleanHost)) {
+      return { ok: false, message: "Loopback or link-local IP addresses are not allowed for network printers." };
+    }
+    return { ok: true, host: cleanHost, port };
+  }
+  try {
+    const records = await dns.lookup(cleanHost, { all: true });
+    if (!records.length || records.some((r) => isBlockedPrinterIp(r.address))) {
+      return { ok: false, message: "Printer hostname resolves to a disallowed address." };
+    }
+    return { ok: true, host: records[0].address, port };
+  } catch (err) {
+    return { ok: false, message: `Could not resolve printer host: ${cleanHost}` };
+  }
+}
 
 export const ALL_MENU_THEMES = ["default", "modern", "dark", "list", "elegant", "lapinoz", "food-app", "custom"];
 
@@ -131,9 +205,15 @@ router.post("/signup/send-otp", async (req, res, next) => {
       console.error("Failed to save lead:", e);
     }
 
+    const emailKey = String(email).trim().toLowerCase();
+    const waitSec = checkOtpCooldown(`signup:${emailKey}`);
+    if (waitSec > 0) {
+      return res.status(429).json({ message: `Please wait ${waitSec}s before requesting another OTP.` });
+    }
+
     const admin = await SuperAdmin.findOne();
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    otpCache.set(email, { otp, expires: Date.now() + 10 * 60 * 1000 });
+    const otp = generateOtp();
+    otpCache.set(emailKey, { otp, expires: Date.now() + 10 * 60 * 1000, attempts: 0 });
 
     if (!admin || !admin.smtpEmail || !admin.smtpPassword) {
       console.log(`[DEV MODE] OTP for ${email}: ${otp}`);
@@ -183,8 +263,18 @@ router.post("/signup", async (req, res, next) => {
       return res.status(400).json({ message: "Name, email, password, and OTP are required" });
     }
 
-    const cached = otpCache.get(email);
-    if (!cached || cached.otp !== otp || cached.expires < Date.now()) {
+    const emailKey = String(email).trim().toLowerCase();
+    const cached = otpCache.get(emailKey);
+    if (!cached || cached.expires < Date.now()) {
+      otpCache.delete(emailKey);
+      return res.status(400).json({ message: "Invalid or expired OTP" });
+    }
+    if (cached.otp !== String(otp).trim()) {
+      cached.attempts = (cached.attempts || 0) + 1;
+      if (cached.attempts >= OTP_MAX_ATTEMPTS) {
+        otpCache.delete(emailKey);
+        return res.status(429).json({ message: "Too many invalid attempts. Please request a new OTP." });
+      }
       return res.status(400).json({ message: "Invalid or expired OTP" });
     }
 
@@ -207,7 +297,7 @@ router.post("/signup", async (req, res, next) => {
       subscriptionPlanId: freePlan.id
     });
 
-    otpCache.delete(email);
+    otpCache.delete(emailKey);
 
     const token = createToken(subAdmin, "subadmin");
 
@@ -240,9 +330,15 @@ router.post("/demo/send-otp", async (req, res, next) => {
       console.error("Failed to save lead:", e);
     }
 
+    const emailKey = String(email).trim().toLowerCase();
+    const waitSec = checkOtpCooldown(`demo:${emailKey}`);
+    if (waitSec > 0) {
+      return res.status(429).json({ message: `Please wait ${waitSec}s before requesting another OTP.` });
+    }
+
     const admin = await SuperAdmin.findOne();
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    otpCache.set(email + "_demo", { otp, expires: Date.now() + 10 * 60 * 1000 });
+    const otp = generateOtp();
+    otpCache.set(emailKey + "_demo", { otp, expires: Date.now() + 10 * 60 * 1000, attempts: 0 });
 
     if (!admin || !admin.smtpEmail || !admin.smtpPassword) {
       console.log(`[DEV MODE] Demo OTP for ${email}: ${otp}`);
@@ -290,8 +386,18 @@ router.post("/demo-login-otp", async (req, res, next) => {
       return res.status(400).json({ message: "Email and OTP are required" });
     }
 
-    const cached = otpCache.get(email + "_demo");
-    if (!cached || cached.otp !== otp || cached.expires < Date.now()) {
+    const emailKey = String(email).trim().toLowerCase();
+    const cached = otpCache.get(emailKey + "_demo");
+    if (!cached || cached.expires < Date.now()) {
+      otpCache.delete(emailKey + "_demo");
+      return res.status(400).json({ message: "Invalid or expired OTP" });
+    }
+    if (cached.otp !== String(otp).trim()) {
+      cached.attempts = (cached.attempts || 0) + 1;
+      if (cached.attempts >= OTP_MAX_ATTEMPTS) {
+        otpCache.delete(emailKey + "_demo");
+        return res.status(429).json({ message: "Too many invalid attempts. Please request a new OTP." });
+      }
       return res.status(400).json({ message: "Invalid or expired OTP" });
     }
 
@@ -304,7 +410,7 @@ router.post("/demo-login-otp", async (req, res, next) => {
       return res.status(404).json({ message: "Demo account not found. Please contact support." });
     }
 
-    otpCache.delete(email + "_demo");
+    otpCache.delete(emailKey + "_demo");
 
     const token = createToken(user, "subadmin");
 
@@ -583,12 +689,18 @@ router.post("/forgot-password", async (req, res, next) => {
       return res.status(400).json({ message: "Your WhatsApp is not connected. Please contact the administrator to change your password." });
     }
 
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
+    const waitSec = checkOtpCooldown(`reset:${cleaned}`);
+    if (waitSec > 0) {
+      return res.status(429).json({ message: `Please wait ${waitSec}s before requesting another OTP.` });
+    }
+
+    const otp = generateOtp();
     subAdmin.resetPasswordOtp = otp;
     subAdmin.resetPasswordOtpExpires = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
     await subAdmin.save();
+    resetOtpAttempts.delete(subAdmin.id.toString());
 
-    await whatsappManager.sendOTP(subAdmin.id, subAdmin.whatsAppNumber, otp);
+    await whatsappManager.sendOTP(subAdmin.id, subAdmin.whatsAppNumber || cleaned, otp);
 
     return res.json({ message: "OTP sent to your WhatsApp number." });
   } catch (error) {
@@ -610,13 +722,28 @@ router.post("/verify-otp", async (req, res, next) => {
 
     const subAdmin = await SubAdmin.findOne({
       where: {
-        whatsAppNumber: cleaned,
-        resetPasswordOtp: otp,
-        resetPasswordOtpExpires: { [Op.gt]: new Date() }
+        [Op.or]: [
+          { whatsAppNumber: cleaned },
+          { phone: cleaned }
+        ]
       }
     });
 
-    if (!subAdmin) {
+    if (!subAdmin || !subAdmin.resetPasswordOtp || !subAdmin.resetPasswordOtpExpires || subAdmin.resetPasswordOtpExpires <= new Date()) {
+      return res.status(400).json({ message: "Invalid or expired OTP." });
+    }
+
+    if (String(subAdmin.resetPasswordOtp) !== String(otp).trim()) {
+      const attemptKey = subAdmin.id.toString();
+      const attempts = (resetOtpAttempts.get(attemptKey) || 0) + 1;
+      if (attempts >= OTP_MAX_ATTEMPTS) {
+        subAdmin.resetPasswordOtp = null;
+        subAdmin.resetPasswordOtpExpires = null;
+        await subAdmin.save();
+        resetOtpAttempts.delete(attemptKey);
+        return res.status(429).json({ message: "Too many invalid attempts. Please request a new OTP." });
+      }
+      resetOtpAttempts.set(attemptKey, attempts);
       return res.status(400).json({ message: "Invalid or expired OTP." });
     }
 
@@ -644,13 +771,28 @@ router.post("/reset-password", async (req, res, next) => {
 
     const subAdmin = await SubAdmin.findOne({
       where: {
-        whatsAppNumber: cleaned,
-        resetPasswordOtp: otp,
-        resetPasswordOtpExpires: { [Op.gt]: new Date() }
+        [Op.or]: [
+          { whatsAppNumber: cleaned },
+          { phone: cleaned }
+        ]
       }
     });
 
-    if (!subAdmin) {
+    if (!subAdmin || !subAdmin.resetPasswordOtp || !subAdmin.resetPasswordOtpExpires || subAdmin.resetPasswordOtpExpires <= new Date()) {
+      return res.status(400).json({ message: "Invalid or expired OTP." });
+    }
+
+    if (String(subAdmin.resetPasswordOtp) !== String(otp).trim()) {
+      const attemptKey = subAdmin.id.toString();
+      const attempts = (resetOtpAttempts.get(attemptKey) || 0) + 1;
+      if (attempts >= OTP_MAX_ATTEMPTS) {
+        subAdmin.resetPasswordOtp = null;
+        subAdmin.resetPasswordOtpExpires = null;
+        await subAdmin.save();
+        resetOtpAttempts.delete(attemptKey);
+        return res.status(429).json({ message: "Too many invalid attempts. Please request a new OTP." });
+      }
+      resetOtpAttempts.set(attemptKey, attempts);
       return res.status(400).json({ message: "Invalid or expired OTP." });
     }
 
@@ -658,6 +800,7 @@ router.post("/reset-password", async (req, res, next) => {
     subAdmin.resetPasswordOtp = null;
     subAdmin.resetPasswordOtpExpires = null;
     await subAdmin.save();
+    resetOtpAttempts.delete(subAdmin.id.toString());
 
     return res.json({ message: "Password reset successfully." });
   } catch (error) {
@@ -710,56 +853,186 @@ router.get("/superadmin/leads", requireAuth(["superadmin"]), async (req, res, ne
   }
 });
 
-router.post("/test-printer-network", requireAuth(["subadmin", "superadmin"]), (req, res) => {
+function formatBytes(bytes, decimals = 2) {
+  if (!+bytes) return '0 Bytes';
+  const k = 1024;
+  const dm = decimals < 0 ? 0 : decimals;
+  const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB'];
+  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(dm))} ${sizes[i]}`;
+}
+
+router.get("/superadmin/system-status", requireAuth(["superadmin"]), async (req, res, next) => {
+  try {
+    const startTime = Date.now();
+
+    // 1. Current DB Size
+    const [dbSizeRows] = await sequelize.query(`
+      SELECT 
+        current_database() AS db_name,
+        pg_database_size(current_database()) AS size_bytes,
+        pg_size_pretty(pg_database_size(current_database())) AS size_pretty;
+    `);
+    const dbSize = dbSizeRows && dbSizeRows[0] ? dbSizeRows[0] : {};
+    const usedBytes = parseInt(dbSize.size_bytes, 10) || 0;
+
+    // Allocated database storage limit (default 512 MB for free cloud DB or configurable via DB_STORAGE_QUOTA_MB)
+    const parsedQuota = parseInt(process.env.DB_STORAGE_QUOTA_MB, 10);
+    const storageQuotaMB = Number.isFinite(parsedQuota) && parsedQuota > 0 ? parsedQuota : 512;
+    const allocatedLimitBytes = storageQuotaMB * 1024 * 1024;
+    const freeSpaceBytes = Math.max(0, allocatedLimitBytes - usedBytes);
+    const dbUsedPercentage = Number(((usedBytes / allocatedLimitBytes) * 100).toFixed(1));
+
+    // 2. Active connections (graceful fallback on restricted/pooled DB roles)
+    let activeConnections = 1;
+    try {
+      const [connRows] = await sequelize.query(`
+        SELECT count(*) AS active_connections FROM pg_stat_activity WHERE datname = current_database();
+      `);
+      activeConnections = parseInt(connRows?.[0]?.active_connections, 10) || 1;
+    } catch (_) {}
+
+    // 3. PostgreSQL version
+    const [versionRows] = await sequelize.query(`SELECT version();`);
+    const pgVersionRaw = versionRows?.[0]?.version || "PostgreSQL";
+    const pgVersion = pgVersionRaw.split(",")[0] || "PostgreSQL";
+
+    // 4. Top tables by storage size
+    const [tableSizes] = await sequelize.query(`
+      SELECT 
+        table_name,
+        pg_total_relation_size(quote_ident(table_name)) AS bytes,
+        pg_size_pretty(pg_total_relation_size(quote_ident(table_name))) AS size_pretty
+      FROM information_schema.tables 
+      WHERE table_schema = 'public' 
+        AND table_type = 'BASE TABLE'
+      ORDER BY pg_total_relation_size(quote_ident(table_name)) DESC
+      LIMIT 10;
+    `);
+
+    // 5. System RAM / Memory
+    const totalMem = os.totalmem();
+    const freeMem = os.freemem();
+    const usedMem = totalMem - freeMem;
+    const memUsage = process.memoryUsage();
+    const pingMs = Date.now() - startTime;
+
+    return res.json({
+      database: {
+        name: dbSize.db_name || "dreamapp",
+        sizeBytes: usedBytes,
+        sizePretty: dbSize.size_pretty || formatBytes(usedBytes),
+        allocatedLimitBytes,
+        allocatedLimitPretty: formatBytes(allocatedLimitBytes),
+        freeSpaceBytes,
+        freeSpacePretty: formatBytes(freeSpaceBytes),
+        usedPercentage: dbUsedPercentage,
+        activeConnections,
+        version: pgVersion,
+        pingMs,
+        status: usedBytes < allocatedLimitBytes * 0.9 ? "healthy" : "warning",
+        topTables: (tableSizes || []).map(t => ({
+          tableName: t.table_name,
+          bytes: parseInt(t.bytes, 10) || 0,
+          sizePretty: t.size_pretty
+        }))
+      },
+      memory: {
+        totalBytes: totalMem,
+        totalPretty: formatBytes(totalMem),
+        usedBytes: usedMem,
+        usedPretty: formatBytes(usedMem),
+        freeBytes: freeMem,
+        freePretty: formatBytes(freeMem),
+        usedPercent: Number(((usedMem / totalMem) * 100).toFixed(1)),
+        process: {
+          rssMB: (memUsage.rss / (1024 * 1024)).toFixed(1),
+          heapTotalMB: (memUsage.heapTotal / (1024 * 1024)).toFixed(1),
+          heapUsedMB: (memUsage.heapUsed / (1024 * 1024)).toFixed(1)
+        },
+        uptimeSeconds: Math.floor(process.uptime()),
+        nodeVersion: process.version,
+        platform: `${os.platform()} (${os.arch()})`
+      }
+    });
+  } catch (error) {
+    console.error("System status error:", error);
+    next(error);
+  }
+});
+
+router.post("/test-printer-network", requireAuth(["subadmin", "superadmin"]), async (req, res) => {
   const { host, port = 9100 } = req.body;
   if (!host) {
     return res.status(400).json({ message: "Printer IP address or hostname is required" });
   }
 
+  const target = await validatePrinterTarget(host, port);
+  if (!target.ok) {
+    return res.status(400).json({ message: target.message });
+  }
+
   const socket = new net.Socket();
+  let responded = false;
+  const finish = (status, body) => {
+    if (responded) return;
+    responded = true;
+    socket.destroy();
+    return res.status(status).json(body);
+  };
+
   socket.setTimeout(6000);
-
-  socket.connect(Number(port) || 9100, host, () => {
-    socket.destroy();
-    return res.json({ success: true, message: `Connected to thermal printer at ${host}:${port}` });
+  socket.connect(target.port, target.host, () => {
+    finish(200, { success: true, message: `Connected to thermal printer at ${host}:${target.port}` });
   });
-
   socket.on("error", (err) => {
-    socket.destroy();
-    return res.status(500).json({ message: `Could not connect to printer at ${host}:${port}: ${err.message}` });
+    finish(500, { message: `Could not connect to printer at ${host}:${target.port}: ${err.message}` });
   });
-
   socket.on("timeout", () => {
-    socket.destroy();
-    return res.status(504).json({ message: `Connection timed out connecting to printer at ${host}:${port}` });
+    finish(504, { message: `Connection timed out connecting to printer at ${host}:${target.port}` });
   });
 });
 
-router.post("/print-network", requireAuth(["subadmin", "superadmin"]), (req, res) => {
+router.post("/print-network", requireAuth(["subadmin", "superadmin"]), async (req, res) => {
   const { host, port = 9100, payloadBase64 } = req.body;
   if (!host || !payloadBase64) {
     return res.status(400).json({ message: "Host and print payload are required" });
   }
 
-  const buffer = Buffer.from(payloadBase64, "base64");
-  const socket = new net.Socket();
-  socket.setTimeout(5000);
+  const target = await validatePrinterTarget(host, port);
+  if (!target.ok) {
+    return res.status(400).json({ message: target.message });
+  }
 
-  socket.connect(Number(port) || 9100, host, () => {
+  const buffer = Buffer.from(String(payloadBase64), "base64");
+  if (buffer.length > 256 * 1024) {
+    return res.status(413).json({ message: "Print payload exceeds 256 KB limit" });
+  }
+
+  const socket = new net.Socket();
+  let responded = false;
+  const finish = (status, body) => {
+    if (responded) return;
+    responded = true;
+    socket.destroy();
+    return res.status(status).json(body);
+  };
+
+  socket.setTimeout(5000);
+  socket.connect(target.port, target.host, () => {
     socket.write(buffer, () => {
       socket.end();
-      return res.json({ success: true, message: "Print job sent to network printer" });
+      if (!responded) {
+        responded = true;
+        return res.json({ success: true, message: "Print job sent to network printer" });
+      }
     });
   });
-
   socket.on("error", (err) => {
-    socket.destroy();
-    return res.status(500).json({ message: `Network printer error: ${err.message}` });
+    finish(500, { message: `Network printer error: ${err.message}` });
   });
-
   socket.on("timeout", () => {
-    socket.destroy();
-    return res.status(504).json({ message: "Network printer connection timed out" });
+    finish(504, { message: "Network printer connection timed out" });
   });
 });
 

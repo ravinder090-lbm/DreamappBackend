@@ -12,6 +12,10 @@ import { DeliveryAgent } from "../models/DeliveryAgent.js";
 import { User } from "../models/User.js";
 import { Task } from "../models/Task.js";
 import { sequelize } from "../lib/db.js";
+import { invalidatePublicCatalogCache, invalidateWaiterCache } from "./publicRoutes.js";
+import { invalidateOrdersCache } from "./orderRoutes.js";
+
+const SENSITIVE_SUBADMIN_ATTRS = ["password", "waiterPassword", "waiterPin", "resetPasswordOtp", "resetPasswordOtpExpires"];
 
 const router = Router();
 
@@ -23,6 +27,7 @@ router.get("/", async (req, res, next) => {
     const limit = parseInt(req.query.limit) || 15;
 
     const options = {
+      attributes: { exclude: SENSITIVE_SUBADMIN_ATTRS },
       order: [["createdAt", "DESC"]],
       include: ["subscriptionPlan"]
     };
@@ -68,8 +73,12 @@ router.post("/:id", async (req, res, next) => {
     }
 
     const subAdmin = await SubAdmin.findByPk(req.params.id, {
+      attributes: { exclude: SENSITIVE_SUBADMIN_ATTRS },
       include: ["subscriptionPlan"]
     });
+    invalidatePublicCatalogCache(req.params.id);
+    invalidateWaiterCache(req.params.id);
+    invalidateOrdersCache(req.params.id);
     return res.json(subAdmin);
   } catch (error) {
     return next(error);
@@ -102,6 +111,9 @@ router.delete("/:id", async (req, res, next) => {
     await SubAdmin.destroy({ where: { id: subAdminId }, transaction });
 
     await transaction.commit();
+    invalidatePublicCatalogCache(subAdminId);
+    invalidateWaiterCache(subAdminId);
+    invalidateOrdersCache(subAdminId);
     return res.status(204).send();
   } catch (error) {
     await transaction.rollback();

@@ -94,7 +94,7 @@ class WhatsAppManager {
           
           // Emit QR code to subadmin if Socket.io is initialized
           if (this.io) {
-            this.io.to(subAdminId).emit("whatsapp_qr", { qr: qrDataUrl });
+            this.io.to(`admin:${subAdminId}`).emit("whatsapp_qr", { qr: qrDataUrl });
           }
         } catch (err) {
           console.error(`Error generating QR code for subadmin ${subAdminId}:`, err);
@@ -104,7 +104,7 @@ class WhatsAppManager {
       if (connection === "connecting") {
         console.log(`Connecting WhatsApp for subadmin ${subAdminId}...`);
         if (this.io) {
-          this.io.to(subAdminId).emit("whatsapp_status", { status: "connecting" });
+          this.io.to(`admin:${subAdminId}`).emit("whatsapp_status", { status: "connecting" });
         }
       }
 
@@ -131,7 +131,7 @@ class WhatsAppManager {
         }
 
         if (this.io) {
-          this.io.to(subAdminId).emit("whatsapp_status", {
+          this.io.to(`admin:${subAdminId}`).emit("whatsapp_status", {
             status: "connected",
             number: whatsAppNumber,
           });
@@ -160,7 +160,7 @@ class WhatsAppManager {
             console.warn(`Max reconnection attempts reached for subadmin ${subAdminId}.`);
             this.reconnectAttempts.delete(subAdminId);
             if (this.io) {
-              this.io.to(subAdminId).emit("whatsapp_status", { status: "disconnected", reason: "max_reconnect_exceeded" });
+              this.io.to(`admin:${subAdminId}`).emit("whatsapp_status", { status: "disconnected", reason: "max_reconnect_exceeded" });
             }
           }
         } else {
@@ -186,7 +186,7 @@ class WhatsAppManager {
           }
 
           if (this.io) {
-            this.io.to(subAdminId).emit("whatsapp_status", { status: "disconnected" });
+            this.io.to(`admin:${subAdminId}`).emit("whatsapp_status", { status: "disconnected" });
           }
         }
       }
@@ -227,7 +227,7 @@ class WhatsAppManager {
     }
 
     if (this.io) {
-      this.io.to(subAdminId).emit("whatsapp_status", { status: "disconnected" });
+      this.io.to(`admin:${subAdminId}`).emit("whatsapp_status", { status: "disconnected" });
     }
   }
 

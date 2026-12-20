@@ -7,8 +7,12 @@
     "node": "24.x"
   },
   "scripts": {
-    "dev": "nodemon src/index.js",
+    "dev": "node scripts/local-db.js ensure && nodemon src/index.js",
     "start": "node src/index.js",
+    "db:init": "node scripts/local-db.js init",
+    "db:start": "node scripts/local-db.js start",
+    "db:stop": "node scripts/local-db.js stop",
+    "db:status": "node scripts/local-db.js status",
     "build": "echo \"No build required for backend\"",
     "migrate:waiter-credentials": "node add-waiter-credentials.js",
     "migrate:waiters": "node add-waiters.js",

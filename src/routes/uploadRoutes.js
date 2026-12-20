@@ -67,7 +67,13 @@ router.post("/", upload.single("file"), async (req, res, next) => {
       const publicUrl = await uploadToB2(req.file.buffer, req.file.originalname, req.file.mimetype);
       return res.status(201).json({ url: publicUrl });
     } catch (b2Error) {
-      console.warn("Backblaze B2 upload error, falling back to base64 data URI:", b2Error.message);
+      console.warn("Backblaze B2 upload error:", b2Error.message);
+      const maxFallbackBytes = 1024 * 1024; // 1 MB cap to prevent DB bloat
+      if (req.file.buffer.length > maxFallbackBytes) {
+        return res.status(503).json({
+          message: "Cloud storage unavailable and file exceeds 1 MB fallback limit. Please upload a smaller image or retry later."
+        });
+      }
       const base64Data = `data:${req.file.mimetype};base64,${req.file.buffer.toString("base64")}`;
       return res.status(201).json({ url: base64Data });
     }
