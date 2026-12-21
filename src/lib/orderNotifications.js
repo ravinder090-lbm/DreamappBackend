@@ -1,4 +1,4 @@
-import { SubAdmin } from "../models/index.js";
+import { SubAdmin } from "../models/SubAdmin.js";
 import { whatsappManager } from "./whatsappManager.js";
 
 export function normalizePhoneKey(phone) {
