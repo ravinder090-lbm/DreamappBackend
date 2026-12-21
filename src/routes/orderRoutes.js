@@ -6,6 +6,7 @@ import { Table } from "../models/Table.js";
 import { DeliveryAgent } from "../models/DeliveryAgent.js";
 import { SubAdmin } from "../models/SubAdmin.js";
 import { whatsappManager } from "../lib/whatsappManager.js";
+import { notifyOrderReady } from "../lib/orderNotifications.js";
 import { getClientUrl } from "./publicRoutes.js";
 
 const router = Router();
@@ -313,6 +314,7 @@ const handleUpdateOrder = async (req, res, next) => {
     }
 
     const previousTableId = existingOrder.tableId;
+    const previousStatus = String(existingOrder.status || "").trim().toLowerCase();
 
     await Order.update(updatePayload, {
       where: { id: req.params.id, subAdminId: req.user.id }
@@ -350,6 +352,10 @@ const handleUpdateOrder = async (req, res, next) => {
         req.io.to(order.deliveryAgentId.toString()).emit("order_updated", order);
       }
     }
+
+    notifyOrderReady({ req, order, previousStatus }).catch((err) =>
+      console.error("notifyOrderReady error:", err.message)
+    );
 
     return res.json(order);
   } catch (error) {

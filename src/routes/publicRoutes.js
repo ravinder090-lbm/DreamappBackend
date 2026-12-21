@@ -16,6 +16,7 @@ import { Category } from "../models/Category.js";
 import { Booking } from "../models/Booking.js";
 import { DeliveryAgent } from "../models/DeliveryAgent.js";
 import { whatsappManager } from "../lib/whatsappManager.js";
+import { notifyOrderReady } from "../lib/orderNotifications.js";
 import { geocodeAddress, getHaversineDistance } from "../lib/googleMaps.js";
 import { invalidateOrdersCache, releaseTableIfIdle, sanitizeOrderItems } from "./orderRoutes.js";
 
@@ -726,6 +727,7 @@ router.post("/orders/:orderId/status", async (req, res, next) => {
       return res.status(403).json({ message: "Unauthorized to update this order status" });
     }
 
+    const previousStatus = String(order.status || "").trim().toLowerCase();
     order.status = status;
     await order.save();
 
@@ -745,6 +747,10 @@ router.post("/orders/:orderId/status", async (req, res, next) => {
     if (req.io) {
       req.io.to(order.subAdminId.toString()).emit("order_updated", order);
     }
+
+    notifyOrderReady({ req, order, previousStatus }).catch((err) =>
+      console.error("notifyOrderReady error:", err.message)
+    );
 
     return res.json(order);
   } catch (error) {

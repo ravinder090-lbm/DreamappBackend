@@ -325,6 +325,44 @@ Tap the link above to view your full digital bill, download PDF receipt, and tra
     }
   }
 
+  async sendOrderReady(subAdminId, phone, order, storeName, receiptUrl) {
+    const sock = this.sockets.get(subAdminId.toString());
+    if (!sock || !phone) return;
+
+    let cleaned = String(phone).replace(/\D/g, "");
+    if (cleaned.length === 10) cleaned = "91" + cleaned;
+    if (cleaned.length < 10) return;
+    const jid = `${cleaned}@s.whatsapp.net`;
+
+    const orderRef = order.orderNumber || order.id || "";
+    const orderTypeLabel = `${order.orderType || "Dine In"}${order.tableName ? ` (${order.tableName})` : ""}`;
+
+    let message = `🔔 *${storeName}*
+━━━━━━━━━━━━━━━━━━━━
+✅ *YOUR ORDER IS READY!*
+━━━━━━━━━━━━━━━━━━━━
+*Order #:* ${orderRef}
+*Order Type:* ${orderTypeLabel}${order.customerName ? `\n*Customer:* ${order.customerName}` : ""}
+
+Your order is freshly prepared and ready to serve/pick up!`;
+
+    if (receiptUrl) {
+      message += `\n\n📲 *View Receipt & Status:*\n${receiptUrl}`;
+    }
+
+    message += `\n\n🙏 *Thank you for ordering with ${storeName}!*`;
+
+    try {
+      await Promise.race([
+        sock.sendMessage(jid, { text: message }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("WhatsApp send timeout")), 8000))
+      ]);
+      console.log(`WhatsApp order-ready alert sent to ${cleaned} via subadmin ${subAdminId}`);
+    } catch (err) {
+      console.error(`Failed to send WhatsApp order-ready alert to ${cleaned}:`, err.message);
+    }
+  }
+
   getStatus(subAdminId) {
     const active = this.sockets.has(subAdminId);
     const qr = this.qrCodes.get(subAdminId);
