@@ -651,6 +651,12 @@ router.put("/config", requireAuth(["subadmin"]), async (req, res, next) => {
     if (waiterAction || waiterName !== undefined || waiterPassword !== undefined || waiterPin !== undefined) {
       invalidateWaiterCache(subAdmin.id);
     }
+    if (req.io && (orderTone !== undefined || waiterTone !== undefined)) {
+      req.io.to(subAdmin.id.toString()).emit("tones_updated", {
+        orderTone: subAdmin.orderTone || "default",
+        waiterTone: subAdmin.waiterTone || "default"
+      });
+    }
     return res.json({
       message: "Configuration updated successfully",
       config: configPayload(subAdmin)

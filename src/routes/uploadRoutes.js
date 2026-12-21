@@ -16,7 +16,22 @@ router.get("/file/*", async (req, res, next) => {
 
     const { stream, contentType, contentLength } = await getFileStreamFromB2(key);
 
-    res.setHeader("Content-Type", contentType);
+    const ext = key.split(".").pop()?.toLowerCase();
+    const audioMimeMap = {
+      mp3: "audio/mpeg",
+      wav: "audio/wav",
+      ogg: "audio/ogg",
+      m4a: "audio/mp4",
+      aac: "audio/aac",
+      webm: "audio/webm",
+    };
+    const resolvedType =
+      contentType && contentType !== "application/octet-stream" && contentType !== "b2/x-auto"
+        ? contentType
+        : audioMimeMap[ext] || contentType || "application/octet-stream";
+
+    res.setHeader("Content-Type", resolvedType);
+    res.setHeader("Accept-Ranges", "bytes");
     if (contentLength) {
       res.setHeader("Content-Length", contentLength);
     }
@@ -41,15 +56,25 @@ router.get("/file/*", async (req, res, next) => {
 
 // Configure multer memory storage
 const storage = multer.memoryStorage();
+const MAX_IMAGE_SIZE_BYTES = 2 * 1024 * 1024; // 2 MB
+const MAX_AUDIO_SIZE_BYTES = 2 * 1024 * 1024; // 2 MB
+const MAX_UPLOAD_SIZE_BYTES = Math.max(MAX_IMAGE_SIZE_BYTES, MAX_AUDIO_SIZE_BYTES);
+
+const ALLOWED_IMAGE_EXT = /\.(jpe?g|png|webp|gif)$/i;
+const ALLOWED_AUDIO_EXT = /\.(mp3|wav|ogg|m4a|aac|webm)$/i;
 
 const upload = multer({ 
   storage: storage,
-  limits: { fileSize: 5 * 1024 * 1024 }, // 5MB limit
+  limits: { fileSize: MAX_UPLOAD_SIZE_BYTES },
   fileFilter: (req, file, cb) => {
-    if (file.mimetype.startsWith("image/") || file.mimetype.startsWith("audio/")) {
+    const mime = (file.mimetype || "").toLowerCase();
+    const name = file.originalname || "";
+    const isAllowedImage = /^image\/(jpeg|jpg|png|webp|gif)$/i.test(mime) || (!mime && ALLOWED_IMAGE_EXT.test(name));
+    const isAllowedAudio = mime.startsWith("audio/") || ALLOWED_AUDIO_EXT.test(name);
+    if (isAllowedImage || isAllowedAudio) {
       cb(null, true);
     } else {
-      cb(new Error("Only images and audio files are allowed"));
+      cb(new Error("Only JPG, PNG, WebP, GIF images and MP3, WAV, OGG, M4A, AAC, WebM audio files are allowed"));
     }
   }
 });
@@ -57,10 +82,28 @@ const upload = multer({
 // We only allow subadmins (and superadmins if needed, but categories/menu items are subadmin)
 router.use(requireAuth(["subadmin", "superadmin"]));
 
-router.post("/", upload.single("file"), async (req, res, next) => {
+router.post("/", (req, res, next) => {
+  upload.single("file")(req, res, (err) => {
+    if (!err) return next();
+    if (err instanceof multer.MulterError && err.code === "LIMIT_FILE_SIZE") {
+      return res.status(413).json({ message: "File too large. Maximum allowed size is 2 MB for images and audio." });
+    }
+    return res.status(400).json({ message: err.message || "Invalid file upload" });
+  });
+}, async (req, res, next) => {
   try {
     if (!req.file) {
       return res.status(400).json({ message: "No file provided" });
+    }
+
+    const mime = (req.file.mimetype || "").toLowerCase();
+    const name = req.file.originalname || "";
+    const isAudio = mime.startsWith("audio/") || ALLOWED_AUDIO_EXT.test(name);
+    const maxBytes = isAudio ? MAX_AUDIO_SIZE_BYTES : MAX_IMAGE_SIZE_BYTES;
+    if (req.file.size > maxBytes) {
+      return res.status(413).json({
+        message: `${isAudio ? "Audio" : "Image"} file must be 2 MB or smaller.`
+      });
     }
 
     try {

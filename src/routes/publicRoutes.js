@@ -482,6 +482,7 @@ router.post("/verify-otp", async (req, res, next) => {
         const count = req.io.sockets?.adapter?.rooms?.get(room)?.size || 0;
         console.log(`[Socket.io] Emitting order_created to room "${room}" (active listeners: ${count})`);
         const emitPayload = typeof newOrder.toJSON === "function" ? newOrder.toJSON() : { ...newOrder };
+        emitPayload.source = "public_menu";
         if (table) {
           emitPayload.table = { id: table.id, name: table.name, tableType: table.tableType, code: table.code };
         }
@@ -641,7 +642,7 @@ router.get("/kds/:subAdminId", async (req, res, next) => {
     }
     const subAdmin = await SubAdmin.findOne({
       where: { id: subAdminId },
-      attributes: ["id", "name", "themeColor", "logo"]
+      attributes: ["id", "name", "themeColor", "logo", "orderTone"]
     });
     if (!subAdmin) {
       return res.status(404).json({ message: "Restaurant not found" });
@@ -1075,6 +1076,7 @@ router.post("/waiter/order", async (req, res, next) => {
 
     if (req.io) {
       const emitPayload = typeof newOrder.toJSON === "function" ? newOrder.toJSON() : { ...newOrder };
+      emitPayload.source = "waiter";
       if (finalTableId) {
         const t = await Table.findByPk(finalTableId);
         if (t) {

@@ -240,8 +240,10 @@ router.post("/", async (req, res, next) => {
     if (req.io) {
       const room = req.user.id.toString();
       const count = req.io.sockets?.adapter?.rooms?.get(room)?.size || 0;
-      console.log(`[Socket.io] Emitting order_created to room "${room}" (active listeners: ${count})`);
-      req.io.to(room).emit("order_created", populated);
+      const emitPayload = typeof populated?.toJSON === "function" ? populated.toJSON() : { ...populated };
+      emitPayload.source = "panel";
+      console.log(`[Socket.io] Emitting order_created (panel) to room "${room}" (active listeners: ${count})`);
+      req.io.to(room).emit("order_created", emitPayload);
       if (order.tableId) {
         req.io.to(room).emit("catalog_updated");
       }
