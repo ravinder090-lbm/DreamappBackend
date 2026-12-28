@@ -4,9 +4,11 @@ import { requireAuth } from "../middleware/auth.js";
 import { Table } from "../models/Table.js";
 import { SubAdmin } from "../models/SubAdmin.js";
 import { Order } from "../models/Order.js";
+import { pickAllowed, clampPagination, escapeLike } from "../lib/security.js";
 
 const router = Router();
 const tableTypes = new Set(["table", "room"]);
+const ALLOWED_TABLE_FIELDS = ["name", "code", "capacity", "status", "qrCode", "tableType", "section", "floor"];
 
 function hasValidTableType(tableType) {
   return tableType === undefined || tableTypes.has(tableType);
@@ -16,25 +18,22 @@ router.use(requireAuth(["subadmin"]));
 
 router.get("/", async (req, res, next) => {
   try {
-    const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 15;
-    const search = req.query.search || "";
+    const { limit, offset } = clampPagination(req.query, 15, 100);
+    const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
 
     const options = {
       where: { subAdminId: req.user.id },
-      order: [["createdAt", "DESC"]]
+      order: [["createdAt", "DESC"]],
+      limit,
+      offset,
     };
 
     if (search) {
+      const safeSearch = escapeLike(search);
       options.where[Op.or] = [
-        { name: { [Op.iLike]: `%${search}%` } },
-        { code: { [Op.iLike]: `%${search}%` } }
+        { name: { [Op.iLike]: `%${safeSearch}%` } },
+        { code: { [Op.iLike]: `%${safeSearch}%` } }
       ];
-    }
-
-    if (limit > 0) {
-      options.limit = limit;
-      options.offset = (page - 1) * limit;
     }
 
     const tables = await Table.findAll(options);
@@ -77,9 +76,10 @@ router.post("/", async (req, res, next) => {
       }
     }
 
+    const data = pickAllowed(req.body, ALLOWED_TABLE_FIELDS);
     const table = await Table.create({
-      ...req.body,
-      tableType: req.body.tableType || "table",
+      ...data,
+      tableType: data.tableType || "table",
       subAdminId: req.user.id
     });
     res.status(201).json(table);
@@ -94,7 +94,8 @@ router.post("/:id", async (req, res, next) => {
       return res.status(400).json({ message: "Location type must be either table or room" });
     }
 
-    const [updatedCount] = await Table.update(req.body, {
+    const updateData = pickAllowed(req.body, ALLOWED_TABLE_FIELDS);
+    const [updatedCount] = await Table.update(updateData, {
       where: { id: req.params.id, subAdminId: req.user.id }
     });
 

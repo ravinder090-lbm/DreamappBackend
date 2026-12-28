@@ -19,8 +19,10 @@ import { whatsappManager } from "../lib/whatsappManager.js";
 import { notifyOrderReady } from "../lib/orderNotifications.js";
 import { geocodeAddress, getHaversineDistance } from "../lib/googleMaps.js";
 import { invalidateOrdersCache, releaseTableIfIdle, sanitizeOrderItems } from "./orderRoutes.js";
+import { sanitizePublicOrder, escapeLike, safeCompare, createRateLimiter } from "../lib/security.js";
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const pinRateLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 15, keyPrefix: "pin", message: "Too many PIN attempts. Please try again later." });
 
 function createWaiterToken(subAdminId, waiterName = "") {
   return jwt.sign(
@@ -30,20 +32,51 @@ function createWaiterToken(subAdminId, waiterName = "") {
   );
 }
 
-function checkOptionalWaiterAuth(req, targetSubAdminId) {
+function createKdsToken(subAdminId) {
+  return jwt.sign(
+    { role: "kds", subAdminId: String(subAdminId) },
+    process.env.JWT_SECRET,
+    { expiresIn: "24h" }
+  );
+}
+
+function checkWaiterAuth(req, subAdmin) {
+  const targetSubAdminId = subAdmin?.id || subAdmin;
+  const requiresAuth =
+    subAdmin && typeof subAdmin === "object"
+      ? hasWaiterCredentials(subAdmin) || Boolean(subAdmin.waiterPin)
+      : false;
+
   const authHeader = req.headers.authorization;
   const token = authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : null;
-  if (!token) return { ok: true, authenticated: false };
+  if (!token) {
+    if (requiresAuth) {
+      return { ok: false, status: 401, message: "Waiter authentication required" };
+    }
+    return { ok: true, authenticated: false, isPrivileged: false };
+  }
   try {
     const payload = jwt.verify(token, process.env.JWT_SECRET);
-    const matches =
+    const isPrivileged =
       payload.role === "superadmin" ||
-      (payload.role === "subadmin" && String(payload.id) === String(targetSubAdminId)) ||
+      (payload.role === "subadmin" && String(payload.id) === String(targetSubAdminId));
+    const matches =
+      isPrivileged ||
       (payload.role === "waiter" && String(payload.subAdminId) === String(targetSubAdminId));
-    return { ok: matches, authenticated: matches };
+    if (!matches) {
+      return { ok: false, status: 403, message: "Unauthorized waiter token for this restaurant" };
+    }
+    return { ok: true, authenticated: true, isPrivileged, payload };
   } catch (_) {
-    return { ok: false, authenticated: false };
+    return { ok: false, status: 401, message: "Invalid or expired waiter token" };
   }
+}
+
+function emitOrderEvent(io, subAdminId, eventName, fullOrder) {
+  if (!io || !subAdminId) return;
+  const room = String(subAdminId);
+  io.to(`admin:${room}`).emit(eventName, fullOrder);
+  io.to(room).emit(eventName, sanitizePublicOrder(fullOrder));
 }
 import { getWaiterCredentials, hasWaiterCredentials } from "../lib/waiterCredentials.js";
 import { getGlobalEnabledThemes } from "./authRoutes.js";
@@ -433,17 +466,22 @@ router.post("/verify-otp", async (req, res, next) => {
       }) : [];
       const dbItemMap = new Map(dbMenuItems.map(m => [m.id.toString(), m]));
 
-      const items = cart.map(item => {
-        const itemId = (item._id || item.id || "").toString();
+      const items = [];
+      for (const item of cart) {
+        const itemId = String(item._id || item.id || "");
         const dbItem = dbItemMap.get(itemId);
-        const verifiedPrice = dbItem ? Number(dbItem.price) : Number(item.price);
-        return {
-          name: dbItem ? dbItem.name : item.name,
-          quantity: Math.max(1, parseInt(item.quantity) || 1),
-          price: verifiedPrice,
-          image: (dbItem && dbItem.image) ? dbItem.image : (item.image || "")
-        };
-      });
+        if (!dbItem) {
+          return res.status(400).json({ message: "One or more cart items are unavailable or invalid." });
+        }
+        items.push({
+          _id: dbItem.id,
+          id: dbItem.id,
+          name: dbItem.name,
+          quantity: Math.max(1, Math.min(999, parseInt(item.quantity, 10) || 1)),
+          price: Number(dbItem.price),
+          image: dbItem.image || ""
+        });
+      }
 
       const subtotal = Number(items.reduce((sum, item) => sum + (item.price * item.quantity), 0).toFixed(2));
       const sgstAmount = Number(((subtotal * (subAdmin?.sgstPercent || 0)) / 100).toFixed(2));
@@ -480,14 +518,12 @@ router.post("/verify-otp", async (req, res, next) => {
       invalidateOrdersCache(finalSubAdminId);
       if (req.io) {
         const room = finalSubAdminId.toString();
-        const count = req.io.sockets?.adapter?.rooms?.get(room)?.size || 0;
-        console.log(`[Socket.io] Emitting order_created to room "${room}" (active listeners: ${count})`);
         const emitPayload = typeof newOrder.toJSON === "function" ? newOrder.toJSON() : { ...newOrder };
         emitPayload.source = "public_menu";
         if (table) {
           emitPayload.table = { id: table.id, name: table.name, tableType: table.tableType, code: table.code };
         }
-        req.io.to(room).emit("order_created", emitPayload);
+        emitOrderEvent(req.io, room, "order_created", emitPayload);
       }
       const clientUrl = getClientUrl(req);
       const receiptUrl = `${clientUrl}/receipt/${newOrder.orderNumber || newOrder.id}`;
@@ -675,7 +711,9 @@ router.get("/kds/:subAdminId", async (req, res, next) => {
       order: [["createdAt", "ASC"]]
     });
 
-    return res.json({ subAdmin, orders });
+    const sanitizedOrders = orders.map(sanitizePublicOrder);
+    const kdsToken = createKdsToken(subAdminId);
+    return res.json({ subAdmin, orders: sanitizedOrders, kdsToken });
   } catch (error) {
     return next(error);
   }
@@ -685,7 +723,7 @@ router.get("/kds/:subAdminId", async (req, res, next) => {
 router.post("/orders/:orderId/status", async (req, res, next) => {
   try {
     const { orderId } = req.params;
-    const { status: rawStatus, subAdminId } = req.body;
+    const { status: rawStatus } = req.body;
     const status = String(rawStatus || "").trim().toLowerCase();
     if (!["pending", "preparing", "completed", "cancelled"].includes(status)) {
       return res.status(400).json({ message: "Invalid status" });
@@ -700,7 +738,8 @@ router.post("/orders/:orderId/status", async (req, res, next) => {
       return res.status(404).json({ message: "Order not found" });
     }
 
-    // Verify caller has permission (matching subAdminId or valid auth token)
+    // Verify caller holds a valid scoped JWT (superadmin, subadmin, waiter, or KDS).
+    // Cancelling an order strictly requires superadmin, subadmin, or waiter token (never KDS).
     const authHeader = req.headers.authorization;
     const token = authHeader?.startsWith("Bearer ") ? authHeader.slice(7) : null;
     let isAuthorized = false;
@@ -708,19 +747,20 @@ router.post("/orders/:orderId/status", async (req, res, next) => {
     if (token) {
       try {
         const payload = jwt.verify(token, process.env.JWT_SECRET);
-        if (
-          payload &&
-          (payload.role === "superadmin" ||
+        if (payload) {
+          const isStaff =
+            payload.role === "superadmin" ||
             (payload.role === "subadmin" && String(payload.id) === String(order.subAdminId)) ||
-            (payload.role === "waiter" && String(payload.subAdminId) === String(order.subAdminId)))
-        ) {
-          isAuthorized = true;
+            (payload.role === "waiter" && String(payload.subAdminId) === String(order.subAdminId));
+          const isKds =
+            payload.role === "kds" &&
+            String(payload.subAdminId) === String(order.subAdminId) &&
+            status !== "cancelled";
+          if (isStaff || isKds) {
+            isAuthorized = true;
+          }
         }
       } catch (e) {}
-    }
-
-    if (!isAuthorized && subAdminId && subAdminId.toString() === order.subAdminId.toString()) {
-      isAuthorized = true;
     }
 
     if (!isAuthorized) {
@@ -737,7 +777,8 @@ router.post("/orders/:orderId/status", async (req, res, next) => {
       if (released) {
         invalidatePublicCatalogCache(order.subAdminId);
         if (req.io) {
-          req.io.to(order.subAdminId.toString()).emit("catalog_updated");
+          const room = order.subAdminId.toString();
+          req.io.to(`admin:${room}`).to(room).emit("catalog_updated");
         }
       }
     }
@@ -745,14 +786,14 @@ router.post("/orders/:orderId/status", async (req, res, next) => {
     invalidateOrdersCache(order.subAdminId);
 
     if (req.io) {
-      req.io.to(order.subAdminId.toString()).emit("order_updated", order);
+      emitOrderEvent(req.io, order.subAdminId, "order_updated", order);
     }
 
     notifyOrderReady({ req, order, previousStatus }).catch((err) =>
       console.error("notifyOrderReady error:", err.message)
     );
 
-    return res.json(order);
+    return res.json(sanitizePublicOrder(order));
   } catch (error) {
     return next(error);
   }
@@ -775,7 +816,8 @@ router.post("/call-waiter", async (req, res, next) => {
     }
 
     if (req.io) {
-      req.io.to(table.subAdminId.toString()).emit("waiter_called", {
+      const room = table.subAdminId.toString();
+      req.io.to(`admin:${room}`).to(room).emit("waiter_called", {
         tableId: table.id,
         tableName: table.name,
         timestamp: new Date()
@@ -806,18 +848,23 @@ router.post("/book-table", async (req, res, next) => {
         where: { id: itemIds, subAdminId }
       }) : [];
       const dbItemMap = new Map(dbMenuItems.map(m => [m.id.toString(), m]));
-      verifiedItems = items.map(i => {
+      verifiedItems = [];
+      for (const i of items) {
         const key = String(i._id || i.id || "");
         const dbItem = dbItemMap.get(key);
-        const qty = Math.max(1, parseInt(i.quantity, 10) || 1);
-        const price = dbItem ? Number(dbItem.price) : Math.max(0, Number(i.price) || 0);
-        return {
-          ...i,
-          name: dbItem ? dbItem.name : i.name,
+        if (!dbItem) {
+          return res.status(400).json({ message: "One or more booking items are unavailable or invalid." });
+        }
+        const qty = Math.max(1, Math.min(999, parseInt(i.quantity, 10) || 1));
+        verifiedItems.push({
+          _id: dbItem.id,
+          id: dbItem.id,
+          name: dbItem.name,
           quantity: qty,
-          price
-        };
-      });
+          price: Number(dbItem.price),
+          instructions: typeof i.instructions === "string" ? i.instructions.slice(0, 300) : ""
+        });
+      }
       subtotal = Number(verifiedItems.reduce((sum, item) => sum + (item.price * item.quantity), 0).toFixed(2));
     }
 
@@ -839,7 +886,8 @@ router.post("/book-table", async (req, res, next) => {
     });
 
     if (req.io) {
-      req.io.to(subAdminId.toString()).emit("booking_created", newBooking);
+      // Only emit booking PII to authenticated admin rooms
+      req.io.to(`admin:${subAdminId.toString()}`).emit("booking_created", newBooking);
     }
     res.json({ message: "Booking placed successfully", booking: newBooking });
   } catch (error) {
@@ -958,11 +1006,14 @@ router.post("/verify-waiter-login", async (req, res, next) => {
 });
 
 // POST /api/public/verify-waiter-pin - Verify Waiter POS PIN
-router.post("/verify-waiter-pin", async (req, res, next) => {
+router.post("/verify-waiter-pin", pinRateLimiter, async (req, res, next) => {
   try {
     const { subAdminId, pin } = req.body;
     if (!subAdminId || !pin) {
       return res.status(400).json({ success: false, message: "Missing required fields" });
+    }
+    if (!UUID_REGEX.test(String(subAdminId))) {
+      return res.status(400).json({ success: false, message: "Invalid restaurant ID format" });
     }
     const subAdmin = await SubAdmin.findByPk(subAdminId).catch(() => null);
     if (!subAdmin) {
@@ -971,7 +1022,13 @@ router.post("/verify-waiter-pin", async (req, res, next) => {
     if (hasWaiterCredentials(subAdmin)) {
       return res.status(400).json({ success: false, message: "Use the waiter name and password to sign in" });
     }
-    if (subAdmin.waiterPin && String(subAdmin.waiterPin) === String(pin)) {
+    const storedPin = String(subAdmin.waiterPin || "");
+    const pinMatches = storedPin
+      ? storedPin.startsWith("$2")
+        ? await bcrypt.compare(String(pin), storedPin)
+        : safeCompare(storedPin, String(pin))
+      : false;
+    if (pinMatches) {
       const token = createWaiterToken(subAdmin.id, "PIN Waiter");
       return res.json({ success: true, token });
     }
@@ -992,14 +1049,14 @@ router.post("/waiter/order", async (req, res, next) => {
     if (!UUID_REGEX.test(subAdminId)) {
       return res.status(400).json({ message: "Invalid restaurant ID format" });
     }
-    const authCheck = checkOptionalWaiterAuth(req, subAdminId);
-    if (!authCheck.ok) {
-      return res.status(403).json({ message: "Unauthorized waiter token for this restaurant" });
-    }
 
     const subAdmin = await SubAdmin.findByPk(subAdminId);
     if (!subAdmin) {
       return res.status(404).json({ message: "Restaurant not found" });
+    }
+    const authCheck = checkWaiterAuth(req, subAdmin);
+    if (!authCheck.ok) {
+      return res.status(authCheck.status).json({ message: authCheck.message });
     }
 
     const isDineIn = orderType === "Dine In";
@@ -1026,44 +1083,51 @@ router.post("/waiter/order", async (req, res, next) => {
     }) : [];
     const dbItemMap = new Map(dbMenuItems.map(m => [m.id.toString(), m]));
 
-    const formattedItems = sanitizeOrderItems(cart.map(i => {
+    const rawItems = [];
+    for (const i of cart) {
       const key = String(i._id || i.id || "");
       const dbItem = dbItemMap.get(key);
-      const quantity = Math.max(1, parseInt(i.quantity, 10) || 1);
+      if (!dbItem && !authCheck.isPrivileged) {
+        return res.status(400).json({ message: "One or more cart items are invalid or unavailable." });
+      }
+      const quantity = Math.max(1, Math.min(999, parseInt(i.quantity, 10) || 1));
       const price = dbItem ? Number(dbItem.price) : Math.max(0, Number(i.price) || 0);
-      return {
-        _id: i._id || i.id,
-        name: dbItem ? dbItem.name : i.name,
+      rawItems.push({
+        _id: dbItem ? dbItem.id : (i._id || i.id),
+        name: dbItem ? dbItem.name : String(i.name || "Custom Item").slice(0, 120),
         quantity,
         price,
-        instructions: i.instructions || ""
-      };
-    }));
+        instructions: typeof i.instructions === "string" ? i.instructions.slice(0, 300) : ""
+      });
+    }
+    const formattedItems = sanitizeOrderItems(rawItems);
 
     const subtotal = Number(formattedItems.reduce((sum, item) => sum + (item.price * item.quantity), 0).toFixed(2));
     const sgstAmount = Number(((subtotal * (subAdmin.sgstPercent || 0)) / 100).toFixed(2));
     const cgstAmount = Number(((subtotal * (subAdmin.cgstPercent || 0)) / 100).toFixed(2));
     const total = Number((subtotal + sgstAmount + cgstAmount).toFixed(2));
 
-    const orderNumber = `ORD-${Math.floor(10000 + Math.random() * 90000)}`;
+    const orderNumber = `ORD-${Date.now().toString().slice(-5)}-${crypto.randomInt(100, 999)}`;
+    const safePhone = typeof customerPhone === "string" ? customerPhone.trim() : "";
+    const safeName = typeof customerName === "string" ? customerName.trim() : "";
 
-    if (customerPhone) {
-      const existingUser = await User.findOne({ where: { subAdminId, phone: customerPhone } });
-      if (!existingUser) {
-        await User.create({
+    if (safePhone && safePhone !== "9999999999") {
+      await User.findOrCreate({
+        where: { subAdminId, phone: safePhone },
+        defaults: {
           subAdminId,
-          name: customerName || "Guest",
-          phone: customerPhone,
-          email: `${customerPhone}@guest.local`,
+          name: safeName || "Guest",
+          phone: safePhone,
+          email: `${safePhone}@guest.local`,
           status: "active"
-        });
-      }
+        }
+      });
     }
 
     const newOrder = await Order.create({
       orderNumber,
-      customerName: customerName || "Walk-in Guest",
-      customerPhone: customerPhone || "",
+      customerName: safeName || "Walk-in Guest",
+      customerPhone: safePhone,
       status: "preparing",
       orderType: orderType || "Dine In",
       items: formattedItems,
@@ -1089,11 +1153,11 @@ router.post("/waiter/order", async (req, res, next) => {
           emitPayload.table = { id: t.id, name: t.name, tableType: t.tableType, code: t.code };
         }
       }
-      req.io.to(subAdminId.toString()).emit("order_created", emitPayload);
-      req.io.to(subAdminId.toString()).emit("catalog_updated");
+      emitOrderEvent(req.io, subAdminId.toString(), "order_created", emitPayload);
+      req.io.to(`admin:${subAdminId.toString()}`).to(subAdminId.toString()).emit("catalog_updated");
     }
 
-    if (customerPhone && subAdmin && subAdmin.whatsAppConnected) {
+    if (customerPhone && customerPhone !== "9999999999" && subAdmin && subAdmin.whatsAppConnected) {
       const clientUrl = getClientUrl(req);
       const receiptUrl = `${clientUrl}/receipt/${newOrder.orderNumber || newOrder.id}`;
       whatsappManager.sendOrderInvoice(
@@ -1123,19 +1187,18 @@ router.put("/waiter/order/:orderId", async (req, res, next) => {
     if (!UUID_REGEX.test(orderId) || !UUID_REGEX.test(subAdminId)) {
       return res.status(400).json({ message: "Invalid order or restaurant ID format" });
     }
-    const authCheck = checkOptionalWaiterAuth(req, subAdminId);
+    const subAdmin = await SubAdmin.findByPk(subAdminId);
+    if (!subAdmin) {
+      return res.status(404).json({ message: "Restaurant not found" });
+    }
+    const authCheck = checkWaiterAuth(req, subAdmin);
     if (!authCheck.ok) {
-      return res.status(403).json({ message: "Unauthorized waiter token for this restaurant" });
+      return res.status(authCheck.status).json({ message: authCheck.message });
     }
 
     const order = await Order.findOne({ where: { id: orderId, subAdminId } });
     if (!order) {
       return res.status(404).json({ message: "Order not found" });
-    }
-
-    const subAdmin = await SubAdmin.findByPk(subAdminId);
-    if (!subAdmin) {
-      return res.status(404).json({ message: "Restaurant not found" });
     }
 
     const finalOrderType = orderType || order.orderType || "Dine In";
@@ -1169,19 +1232,24 @@ router.put("/waiter/order/:orderId", async (req, res, next) => {
     }) : [];
     const dbItemMap = new Map(dbMenuItems.map(m => [m.id.toString(), m]));
 
-    const formattedItems = sanitizeOrderItems(cart.map(i => {
+    const rawItems = [];
+    for (const i of cart) {
       const key = String(i._id || i.id || "");
       const dbItem = dbItemMap.get(key);
-      const quantity = Math.max(1, parseInt(i.quantity, 10) || 1);
+      if (!dbItem && !authCheck.isPrivileged) {
+        return res.status(400).json({ message: "One or more cart items are invalid or unavailable." });
+      }
+      const quantity = Math.max(1, Math.min(999, parseInt(i.quantity, 10) || 1));
       const price = dbItem ? Number(dbItem.price) : Math.max(0, Number(i.price) || 0);
-      return {
-        _id: i._id || i.id,
-        name: dbItem ? dbItem.name : i.name,
+      rawItems.push({
+        _id: dbItem ? dbItem.id : (i._id || i.id),
+        name: dbItem ? dbItem.name : String(i.name || "Custom Item").slice(0, 120),
         quantity,
         price,
-        instructions: i.instructions || ""
-      };
-    }));
+        instructions: typeof i.instructions === "string" ? i.instructions.slice(0, 300) : ""
+      });
+    }
+    const formattedItems = sanitizeOrderItems(rawItems);
 
     const subtotal = Number(formattedItems.reduce((sum, item) => sum + (item.price * item.quantity), 0).toFixed(2));
     const sgstAmount = Number(((subtotal * (subAdmin.sgstPercent || 0)) / 100).toFixed(2));
@@ -1197,9 +1265,8 @@ router.put("/waiter/order/:orderId", async (req, res, next) => {
       tableId: finalTableId,
       tableName: finalTableName,
       orderType: finalOrderType,
-      ...(customerName !== undefined ? { customerName: customerName.trim() || order.customerName } : {}),
-      ...(customerPhone !== undefined ? { customerPhone: customerPhone.trim() } : {}),
-      ...(notes !== undefined ? { notes } : {})
+      ...(typeof customerName === "string" ? { customerName: customerName.trim() || order.customerName } : {}),
+      ...(typeof customerPhone === "string" ? { customerPhone: customerPhone.trim() } : {})
     }, { where: { id: orderId, subAdminId } });
 
     const updatedOrder = await Order.findOne({
@@ -1223,12 +1290,12 @@ router.put("/waiter/order/:orderId", async (req, res, next) => {
       } else if (!finalTableId) {
         emitPayload.table = null;
       }
-      req.io.to(subAdminId.toString()).emit("order_updated", emitPayload);
-      req.io.to(subAdminId.toString()).emit("catalog_updated");
+      emitOrderEvent(req.io, subAdminId.toString(), "order_updated", emitPayload);
+      req.io.to(`admin:${subAdminId.toString()}`).to(subAdminId.toString()).emit("catalog_updated");
     }
 
     const targetPhone = updatedOrder.customerPhone || order.customerPhone;
-    if (targetPhone) {
+    if (targetPhone && targetPhone !== "9999999999") {
       const sa = await SubAdmin.findByPk(subAdminId);
       if (sa && sa.whatsAppConnected) {
         const clientUrl = getClientUrl(req);
@@ -1267,7 +1334,17 @@ router.get("/waiter/:subAdminId/orders", async (req, res, next) => {
     if (!UUID_REGEX.test(subAdminId)) {
       return res.status(400).json({ message: "Invalid restaurant ID format" });
     }
-    
+    const subAdmin = await SubAdmin.findByPk(subAdminId, {
+      attributes: ["id", "waiterPin", "waiters", "waiterName", "waiterPassword"]
+    });
+    if (!subAdmin) {
+      return res.status(404).json({ message: "Restaurant not found" });
+    }
+    const authCheck = checkWaiterAuth(req, subAdmin);
+    if (!authCheck.ok) {
+      return res.status(authCheck.status).json({ message: authCheck.message });
+    }
+
     const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
     const orders = await Order.findAll({
       where: {
@@ -1275,10 +1352,11 @@ router.get("/waiter/:subAdminId/orders", async (req, res, next) => {
         createdAt: { [Op.gte]: oneDayAgo },
         status: { [Op.in]: ["pending", "accepted", "preparing", "ready", "served"] }
       },
-      order: [["createdAt", "DESC"]]
+      order: [["createdAt", "DESC"]],
+      limit: 100
     });
 
-    return res.json(orders);
+    return res.json(authCheck.authenticated ? orders : orders.map(sanitizePublicOrder));
   } catch (error) {
     return next(error);
   }
@@ -1288,21 +1366,32 @@ router.get("/waiter/:subAdminId/orders", async (req, res, next) => {
 router.get("/waiter/:subAdminId/users", async (req, res, next) => {
   try {
     const { subAdminId } = req.params;
-    const { search } = req.query;
+    const rawSearch = typeof req.query.search === "string" ? req.query.search.trim() : "";
     if (!UUID_REGEX.test(subAdminId)) {
       return res.status(400).json({ message: "Invalid restaurant ID format" });
     }
-    
-    if (!search || search.length < 3) {
+    const subAdmin = await SubAdmin.findByPk(subAdminId, {
+      attributes: ["id", "waiterPin", "waiters", "waiterName", "waiterPassword"]
+    });
+    if (!subAdmin) {
+      return res.status(404).json({ message: "Restaurant not found" });
+    }
+    const authCheck = checkWaiterAuth(req, subAdmin);
+    if (!authCheck.ok) {
+      return res.status(authCheck.status).json({ message: authCheck.message });
+    }
+
+    if (rawSearch.length < 3) {
       return res.json([]);
     }
-    
+    const safeSearch = escapeLike(rawSearch);
+
     const users = await User.findAll({
       where: {
         subAdminId,
         [Op.or]: [
-          { phone: { [Op.like]: `%${search}%` } },
-          { name: { [Op.iLike]: `%${search}%` } }
+          { phone: { [Op.iLike]: `%${safeSearch}%` } },
+          { name: { [Op.iLike]: `%${safeSearch}%` } }
         ]
       },
       attributes: ["id", "name", "phone"],

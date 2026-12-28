@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { Op } from "sequelize";
+import { Op, fn, col } from "sequelize";
 import { requireAuth } from "../middleware/auth.js";
 import { Order } from "../models/Order.js";
 import { User } from "../models/User.js";
@@ -24,7 +24,7 @@ router.get("/", async (req, res, next) => {
       categoriesCount,
       menuItemsCount,
       ordersInLast7Days,
-      allOrdersStatus
+      statusGroups,
     ] = await Promise.all([
       Order.count({ where: { subAdminId: req.user.id } }),
       User.count({ where: { subAdminId: req.user.id } }),
@@ -35,18 +35,23 @@ router.get("/", async (req, res, next) => {
       Order.findAll({
         where: {
           subAdminId: req.user.id,
-          createdAt: { [Op.gte]: sevenDaysAgo }
+          createdAt: { [Op.gte]: sevenDaysAgo },
         },
-        attributes: ["total", "createdAt"]
+        attributes: ["total", "createdAt"],
+        raw: true,
       }),
 
       Order.findAll({
         where: { subAdminId: req.user.id },
-        attributes: ["status"]
-      })
+        attributes: [
+          "status",
+          [fn("COUNT", col("id")), "count"],
+        ],
+        group: ["status"],
+        raw: true,
+      }),
     ]);
 
-    // Aggregate trends in JS
     const orderTrendRawMap = {};
     ordersInLast7Days.forEach((ord) => {
       const dateStr = new Date(ord.createdAt).toISOString().split("T")[0];
@@ -54,7 +59,7 @@ router.get("/", async (req, res, next) => {
         orderTrendRawMap[dateStr] = { count: 0, revenue: 0 };
       }
       orderTrendRawMap[dateStr].count += 1;
-      orderTrendRawMap[dateStr].revenue += ord.total;
+      orderTrendRawMap[dateStr].revenue += Number(ord.total) || 0;
     });
 
     const orderTrend = [];
@@ -69,11 +74,10 @@ router.get("/", async (req, res, next) => {
         date: dateStr,
         label: dayLabel,
         count: match ? match.count : 0,
-        revenue: match ? match.revenue : 0
+        revenue: match ? Number(match.revenue.toFixed(2)) : 0,
       });
     }
 
-    // Map status distribution counts
     const statusDistribution = {
       pending: 0,
       accepted: 0,
@@ -83,12 +87,12 @@ router.get("/", async (req, res, next) => {
       out_for_delivery: 0,
       delivered: 0,
       completed: 0,
-      cancelled: 0
+      cancelled: 0,
     };
-    allOrdersStatus.forEach((ord) => {
-      const key = String(ord.status || "").trim().toLowerCase();
+    statusGroups.forEach((row) => {
+      const key = String(row.status || "").trim().toLowerCase();
       if (key && statusDistribution[key] !== undefined) {
-        statusDistribution[key]++;
+        statusDistribution[key] += Number(row.count) || 0;
       }
     });
 
@@ -99,7 +103,7 @@ router.get("/", async (req, res, next) => {
       categories: categoriesCount,
       menuItems: menuItemsCount,
       orderTrend,
-      statusDistribution
+      statusDistribution,
     });
   } catch (error) {
     next(error);

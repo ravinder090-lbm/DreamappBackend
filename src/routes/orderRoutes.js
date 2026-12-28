@@ -8,10 +8,11 @@ import { SubAdmin } from "../models/SubAdmin.js";
 import { whatsappManager } from "../lib/whatsappManager.js";
 import { notifyOrderReady } from "../lib/orderNotifications.js";
 import { getClientUrl } from "./publicRoutes.js";
+import { sanitizePublicOrder, createBoundedCache } from "../lib/security.js";
 
 const router = Router();
 
-const ordersCache = new Map();
+const ordersCache = createBoundedCache(500);
 
 export function invalidateOrdersCache(subAdminId) {
   if (subAdminId) {
@@ -98,8 +99,9 @@ router.use(requireAuth(["subadmin"]));
 
 router.get("/", async (req, res, next) => {
   try {
-    const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 15;
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const rawLimit = parseInt(req.query.limit, 10);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 100) : 15;
     const search = req.query.search || "";
     const cacheKey = `${req.user.id}_${limit}`;
 
@@ -240,13 +242,12 @@ router.post("/", async (req, res, next) => {
 
     if (req.io) {
       const room = req.user.id.toString();
-      const count = req.io.sockets?.adapter?.rooms?.get(room)?.size || 0;
       const emitPayload = typeof populated?.toJSON === "function" ? populated.toJSON() : { ...populated };
       emitPayload.source = "panel";
-      console.log(`[Socket.io] Emitting order_created (panel) to room "${room}" (active listeners: ${count})`);
-      req.io.to(room).emit("order_created", emitPayload);
+      req.io.to(`admin:${room}`).emit("order_created", emitPayload);
+      req.io.to(room).emit("order_created", sanitizePublicOrder(emitPayload));
       if (order.tableId) {
-        req.io.to(room).emit("catalog_updated");
+        req.io.to(`admin:${room}`).to(room).emit("catalog_updated");
       }
     }
 
@@ -344,12 +345,14 @@ const handleUpdateOrder = async (req, res, next) => {
     invalidateOrdersCache(req.user.id);
 
     if (req.io) {
-      req.io.to(req.user.id.toString()).emit("order_updated", order);
+      const room = req.user.id.toString();
+      req.io.to(`admin:${room}`).emit("order_updated", order);
+      req.io.to(room).emit("order_updated", sanitizePublicOrder(order));
       if (tableChanged || (order.tableId && ["completed", "delivered", "cancelled"].includes(order.status))) {
-        req.io.to(req.user.id.toString()).emit("catalog_updated");
+        req.io.to(`admin:${room}`).to(room).emit("catalog_updated");
       }
       if (order.deliveryAgentId) {
-        req.io.to(order.deliveryAgentId.toString()).emit("order_updated", order);
+        req.io.to(`delivery:${order.deliveryAgentId.toString()}`).emit("order_updated", order);
       }
     }
 
@@ -385,9 +388,10 @@ router.delete("/:id", async (req, res, next) => {
     invalidateOrdersCache(req.user.id);
 
     if (req.io) {
-      req.io.to(req.user.id.toString()).emit("order_deleted", { orderId: req.params.id });
+      const room = req.user.id.toString();
+      req.io.to(`admin:${room}`).to(room).emit("order_deleted", { orderId: req.params.id });
       if (tableId) {
-        req.io.to(req.user.id.toString()).emit("catalog_updated");
+        req.io.to(`admin:${room}`).to(room).emit("catalog_updated");
       }
     }
 

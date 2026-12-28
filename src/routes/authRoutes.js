@@ -18,6 +18,7 @@ import { Op } from "sequelize";
 import nodemailer from "nodemailer";
 import bcrypt from "bcrypt";
 import { getWaiterCredentials, hasWaiterCredentials, publicWaiterCredentials, waiterNameKey } from "../lib/waiterCredentials.js";
+import { clampPagination, safeCompare } from "../lib/security.js";
 
 const otpCache = new Map();
 const otpSendCooldown = new Map();
@@ -47,10 +48,22 @@ const cleanupAuthTimer = setInterval(() => {
   for (const [k, ts] of otpSendCooldown.entries()) {
     if (now - ts > OTP_SEND_COOLDOWN_MS * 2) otpSendCooldown.delete(k);
   }
+  for (const [k, entry] of resetOtpAttempts.entries()) {
+    if (!entry || entry.expires < now) resetOtpAttempts.delete(k);
+  }
 }, 5 * 60 * 1000);
 if (cleanupAuthTimer.unref) cleanupAuthTimer.unref();
 
 const ALLOWED_PRINTER_PORTS = new Set([515, 631, 9100, 9101, 9102, 9103, 9104, 9105, 9106, 9107, 9108, 9109]);
+
+function isPrivateIp(ip) {
+  const normalized = ip.toLowerCase().replace(/^::ffff:/, "");
+  if (normalized.startsWith("10.")) return true;
+  if (normalized.startsWith("192.168.")) return true;
+  if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(normalized)) return true;
+  if (normalized.startsWith("fc") || normalized.startsWith("fd")) return true;
+  return false;
+}
 
 function isBlockedPrinterIp(ip) {
   if (!ip) return true;
@@ -58,7 +71,10 @@ function isBlockedPrinterIp(ip) {
   if (normalized === "::1" || normalized === "::" || normalized === "0.0.0.0") return true;
   if (normalized.startsWith("127.") || normalized.startsWith("0.")) return true;
   if (normalized.startsWith("169.254.") || normalized.startsWith("fe80:")) return true;
-  if (normalized.startsWith("fc") || normalized.startsWith("fd")) return false; // private ULA LAN IPv6
+  // Block RFC1918/ULA private IPs in cloud production unless explicitly opted in for on-prem LAN printers
+  if (process.env.NODE_ENV === "production" && process.env.ALLOW_LAN_PRINTERS !== "true" && isPrivateIp(normalized)) {
+    return true;
+  }
   return false;
 }
 
@@ -158,6 +174,12 @@ router.post("/login", async (req, res, next) => {
     if (!email || !password || !role) {
       return res.status(400).json({ message: "Email, password, and role are required" });
     }
+    if (role !== "superadmin" && role !== "subadmin") {
+      return res.status(400).json({ message: "Invalid login role" });
+    }
+    if (typeof email !== "string" || typeof password !== "string") {
+      return res.status(400).json({ message: "Invalid credentials format" });
+    }
 
     const Model = role === "superadmin" ? SuperAdmin : SubAdmin;
     const user = await Model.findOne({ where: { email } });
@@ -216,10 +238,8 @@ router.post("/signup/send-otp", async (req, res, next) => {
     otpCache.set(emailKey, { otp, expires: Date.now() + 10 * 60 * 1000, attempts: 0 });
 
     if (!admin || !admin.smtpEmail || !admin.smtpPassword) {
-      console.log(`[DEV MODE] OTP for ${email}: ${otp}`);
-      // If we are on localhost, maybe we can allow it, but on production we should error.
-      // We will check if the host is localhost based on req.hostname
-      if (req.hostname === 'localhost' || req.hostname === '127.0.0.1') {
+      if (process.env.NODE_ENV !== "production" && (req.hostname === "localhost" || req.hostname === "127.0.0.1")) {
+        console.log(`[DEV MODE] OTP for ${email}: ${otp}`);
         return res.json({ message: "OTP generated (check server console, SMTP not configured)" });
       }
       return res.status(500).json({ message: "SMTP is not configured in this environment's Super Admin dashboard. Please configure it first." });
@@ -261,6 +281,9 @@ router.post("/signup", async (req, res, next) => {
     const { name, email, password, phone, otp } = req.body;
     if (!name || !email || !password || !otp) {
       return res.status(400).json({ message: "Name, email, password, and OTP are required" });
+    }
+    if (typeof password !== "string" || password.length < 6) {
+      return res.status(400).json({ message: "Password must be at least 6 characters long" });
     }
 
     const emailKey = String(email).trim().toLowerCase();
@@ -341,8 +364,8 @@ router.post("/demo/send-otp", async (req, res, next) => {
     otpCache.set(emailKey + "_demo", { otp, expires: Date.now() + 10 * 60 * 1000, attempts: 0 });
 
     if (!admin || !admin.smtpEmail || !admin.smtpPassword) {
-      console.log(`[DEV MODE] Demo OTP for ${email}: ${otp}`);
-      if (req.hostname === 'localhost' || req.hostname === '127.0.0.1') {
+      if (process.env.NODE_ENV !== "production" && (req.hostname === "localhost" || req.hostname === "127.0.0.1")) {
+        console.log(`[DEV MODE] Demo OTP for ${email}: ${otp}`);
         return res.json({ message: "OTP generated (check server console, SMTP not configured)" });
       }
       return res.status(500).json({ message: "SMTP is not configured in this environment's Super Admin dashboard. Please configure it first." });
@@ -433,11 +456,11 @@ router.post("/demo-login-otp", async (req, res, next) => {
 router.post("/delivery-login", async (req, res, next) => {
   try {
     const { phone, pin } = req.body;
-    if (!phone || !pin) {
+    if (!phone || !pin || typeof phone !== "string" || typeof pin !== "string") {
       return res.status(400).json({ message: "Phone and PIN are required" });
     }
 
-    const agent = await DeliveryAgent.findOne({ where: { phone, pin } });
+    const agent = await DeliveryAgent.findOne({ where: { phone: phone.trim(), pin: pin.trim() } });
     if (!agent) {
       return res.status(401).json({ message: "Invalid phone or PIN" });
     }
@@ -652,7 +675,7 @@ router.put("/config", requireAuth(["subadmin"]), async (req, res, next) => {
       invalidateWaiterCache(subAdmin.id);
     }
     if (req.io && (orderTone !== undefined || waiterTone !== undefined)) {
-      req.io.to(subAdmin.id.toString()).emit("tones_updated", {
+      req.io.to(`admin:${subAdmin.id.toString()}`).to(subAdmin.id.toString()).emit("tones_updated", {
         orderTone: subAdmin.orderTone || "default",
         waiterTone: subAdmin.waiterTone || "default"
       });
@@ -669,11 +692,14 @@ router.put("/config", requireAuth(["subadmin"]), async (req, res, next) => {
 router.post("/forgot-password", async (req, res, next) => {
   try {
     const { phone } = req.body;
-    if (!phone) {
+    if (!phone || typeof phone !== "string") {
       return res.status(400).json({ message: "WhatsApp number is required." });
     }
 
     let cleaned = phone.replace(/\D/g, "");
+    if (cleaned.length < 10) {
+      return res.status(400).json({ message: "Please provide a valid 10+ digit WhatsApp number." });
+    }
     if (cleaned.length === 10) {
       cleaned = "91" + cleaned;
     }
@@ -717,11 +743,14 @@ router.post("/forgot-password", async (req, res, next) => {
 router.post("/verify-otp", async (req, res, next) => {
   try {
     const { phone, otp } = req.body;
-    if (!phone || !otp) {
+    if (!phone || !otp || typeof phone !== "string") {
       return res.status(400).json({ message: "WhatsApp number and OTP are required." });
     }
 
     let cleaned = phone.replace(/\D/g, "");
+    if (cleaned.length < 10) {
+      return res.status(400).json({ message: "Invalid or expired OTP." });
+    }
     if (cleaned.length === 10) {
       cleaned = "91" + cleaned;
     }
@@ -739,9 +768,10 @@ router.post("/verify-otp", async (req, res, next) => {
       return res.status(400).json({ message: "Invalid or expired OTP." });
     }
 
-    if (String(subAdmin.resetPasswordOtp) !== String(otp).trim()) {
+    if (!safeCompare(subAdmin.resetPasswordOtp, String(otp).trim())) {
       const attemptKey = subAdmin.id.toString();
-      const attempts = (resetOtpAttempts.get(attemptKey) || 0) + 1;
+      const prev = resetOtpAttempts.get(attemptKey);
+      const attempts = (prev && prev.expires > Date.now() ? prev.count : 0) + 1;
       if (attempts >= OTP_MAX_ATTEMPTS) {
         subAdmin.resetPasswordOtp = null;
         subAdmin.resetPasswordOtpExpires = null;
@@ -749,7 +779,7 @@ router.post("/verify-otp", async (req, res, next) => {
         resetOtpAttempts.delete(attemptKey);
         return res.status(429).json({ message: "Too many invalid attempts. Please request a new OTP." });
       }
-      resetOtpAttempts.set(attemptKey, attempts);
+      resetOtpAttempts.set(attemptKey, { count: attempts, expires: Date.now() + 15 * 60 * 1000 });
       return res.status(400).json({ message: "Invalid or expired OTP." });
     }
 
@@ -762,7 +792,7 @@ router.post("/verify-otp", async (req, res, next) => {
 router.post("/reset-password", async (req, res, next) => {
   try {
     const { phone, otp, newPassword } = req.body;
-    if (!phone || !otp || !newPassword) {
+    if (!phone || !otp || !newPassword || typeof phone !== "string" || typeof newPassword !== "string") {
       return res.status(400).json({ message: "All fields are required." });
     }
 
@@ -771,6 +801,9 @@ router.post("/reset-password", async (req, res, next) => {
     }
 
     let cleaned = phone.replace(/\D/g, "");
+    if (cleaned.length < 10) {
+      return res.status(400).json({ message: "Invalid or expired OTP." });
+    }
     if (cleaned.length === 10) {
       cleaned = "91" + cleaned;
     }
@@ -788,9 +821,10 @@ router.post("/reset-password", async (req, res, next) => {
       return res.status(400).json({ message: "Invalid or expired OTP." });
     }
 
-    if (String(subAdmin.resetPasswordOtp) !== String(otp).trim()) {
+    if (!safeCompare(subAdmin.resetPasswordOtp, String(otp).trim())) {
       const attemptKey = subAdmin.id.toString();
-      const attempts = (resetOtpAttempts.get(attemptKey) || 0) + 1;
+      const prev = resetOtpAttempts.get(attemptKey);
+      const attempts = (prev && prev.expires > Date.now() ? prev.count : 0) + 1;
       if (attempts >= OTP_MAX_ATTEMPTS) {
         subAdmin.resetPasswordOtp = null;
         subAdmin.resetPasswordOtpExpires = null;
@@ -798,7 +832,7 @@ router.post("/reset-password", async (req, res, next) => {
         resetOtpAttempts.delete(attemptKey);
         return res.status(429).json({ message: "Too many invalid attempts. Please request a new OTP." });
       }
-      resetOtpAttempts.set(attemptKey, attempts);
+      resetOtpAttempts.set(attemptKey, { count: attempts, expires: Date.now() + 15 * 60 * 1000 });
       return res.status(400).json({ message: "Invalid or expired OTP." });
     }
 
@@ -823,7 +857,8 @@ router.get("/superadmin/config", requireAuth(["superadmin"]), async (req, res, n
       : ALL_MENU_THEMES;
     res.json({
       smtpEmail: admin.smtpEmail || "",
-      smtpPassword: admin.smtpPassword || "",
+      smtpPassword: "",
+      smtpPasswordSet: Boolean(admin.smtpPassword),
       enabledMenuThemes
     });
   } catch (error) {
@@ -835,10 +870,12 @@ router.put("/superadmin/config", requireAuth(["superadmin"]), async (req, res, n
   try {
     const { smtpEmail, smtpPassword, enabledMenuThemes } = req.body;
     const updateData = {};
-    if (smtpEmail !== undefined) updateData.smtpEmail = smtpEmail;
-    if (smtpPassword !== undefined) updateData.smtpPassword = smtpPassword;
+    if (smtpEmail !== undefined) updateData.smtpEmail = String(smtpEmail || "").trim();
+    if (typeof smtpPassword === "string" && smtpPassword.trim().length > 0) {
+      updateData.smtpPassword = smtpPassword.trim();
+    }
     if (enabledMenuThemes !== undefined && Array.isArray(enabledMenuThemes)) {
-      updateData.enabledMenuThemes = enabledMenuThemes;
+      updateData.enabledMenuThemes = enabledMenuThemes.filter((t) => ALL_MENU_THEMES.includes(t));
     }
     await SuperAdmin.update(
       updateData,
@@ -852,7 +889,12 @@ router.put("/superadmin/config", requireAuth(["superadmin"]), async (req, res, n
 
 router.get("/superadmin/leads", requireAuth(["superadmin"]), async (req, res, next) => {
   try {
-    const leads = await Lead.findAll({ order: [['createdAt', 'DESC']] });
+    const { limit, offset } = clampPagination(req.query, 50, 200);
+    const leads = await Lead.findAll({
+      order: [["createdAt", "DESC"]],
+      limit,
+      offset,
+    });
     res.json(leads);
   } catch (error) {
     next(error);

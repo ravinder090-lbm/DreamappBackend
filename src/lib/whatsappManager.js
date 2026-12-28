@@ -113,7 +113,7 @@ class WhatsAppManager {
         this.qrCodes.delete(subAdminId);
         this.reconnectAttempts.delete(subAdminId);
         
-        let whatsAppNumber = sock.user.id;
+        let whatsAppNumber = sock.user?.id || "";
         // Clean up WhatsApp ID format to just the number
         if (whatsAppNumber.includes(":")) {
           whatsAppNumber = whatsAppNumber.split(":")[0];
@@ -202,7 +202,7 @@ class WhatsAppManager {
         await sock.logout();
       } catch (err) {
         console.error(`Error during socket logout for subadmin ${subAdminId}:`, err);
-        sock.end();
+        if (typeof sock.end === "function") sock.end();
       }
       this.sockets.delete(subAdminId);
     }
@@ -237,7 +237,7 @@ class WhatsAppManager {
       throw new Error("WhatsApp is not connected for this store.");
     }
 
-    let cleaned = phone.replace(/\D/g, "");
+    let cleaned = String(phone || "").replace(/\D/g, "");
     if (cleaned.length === 10) {
       cleaned = "91" + cleaned; // Assume India prefix if 10 digits
     }
@@ -260,7 +260,7 @@ class WhatsAppManager {
       throw new Error("WhatsApp is not connected for this store.");
     }
 
-    let cleaned = phone.replace(/\D/g, "");
+    let cleaned = String(phone || "").replace(/\D/g, "");
     if (cleaned.length === 10) {
       cleaned = "91" + cleaned;
     }
@@ -278,7 +278,7 @@ class WhatsAppManager {
     const sock = this.sockets.get(subAdminId.toString());
     if (!sock || !phone) return;
 
-    let cleaned = phone.replace(/\D/g, "");
+    let cleaned = String(phone || "").replace(/\D/g, "");
     if (cleaned.length === 10) cleaned = "91" + cleaned;
     if (cleaned.length < 10) return; // Invalid phone
     const jid = `${cleaned}@s.whatsapp.net`;

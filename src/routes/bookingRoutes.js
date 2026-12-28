@@ -4,6 +4,7 @@ import { Table } from "../models/Table.js";
 import { requireAuth } from "../middleware/auth.js";
 
 const router = express.Router();
+const ALLOWED_BOOKING_STATUSES = new Set(["pending", "confirmed", "completed", "cancelled", "rejected", "seated"]);
 router.use(requireAuth(["subadmin"]));
 
 // Get all bookings
@@ -13,12 +14,11 @@ router.get("/", async (req, res) => {
     const bookings = await Booking.findAll({
       where: { subAdminId },
       order: [
-        ['date', 'ASC'],
-        ['time', 'ASC']
+        ["date", "ASC"],
+        ["time", "ASC"],
       ],
-      include: [
-        { model: Table, as: "table" }
-      ]
+      include: [{ model: Table, as: "table" }],
+      limit: 200,
     });
     res.json(bookings);
   } catch (error) {
@@ -39,7 +39,13 @@ router.put("/:id", async (req, res) => {
       return res.status(404).json({ error: "Booking not found" });
     }
 
-    if (status) booking.status = status;
+    if (status !== undefined) {
+      const normalizedStatus = String(status).trim().toLowerCase();
+      if (!ALLOWED_BOOKING_STATUSES.has(normalizedStatus)) {
+        return res.status(400).json({ error: "Invalid booking status" });
+      }
+      booking.status = normalizedStatus;
+    }
     if (tableId !== undefined) {
       booking.tableId = tableId || null;
       booking.tableName = tableName || "";

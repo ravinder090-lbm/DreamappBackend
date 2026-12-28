@@ -6,10 +6,22 @@ import { MenuItem } from "../models/MenuItem.js";
 import { Banner } from "../models/Banner.js";
 import { SubAdmin } from "../models/SubAdmin.js";
 import { invalidatePublicCatalogCache } from "./publicRoutes.js";
+import { pickAllowed, clampPagination, createBoundedCache } from "../lib/security.js";
 
 const router = Router();
 
-const catalogCache = new Map();
+const catalogCache = createBoundedCache(500);
+const ALLOWED_CATEGORY_FIELDS = ["name", "description", "image"];
+const ALLOWED_MENU_ITEM_FIELDS = [
+  "name",
+  "price",
+  "categoryId",
+  "description",
+  "image",
+  "foodType",
+  "available",
+];
+const ALLOWED_BANNER_FIELDS = ["title", "description", "image", "status"];
 
 export function invalidateCatalogCache(subAdminId) {
   if (subAdminId) {
@@ -28,10 +40,9 @@ router.use(requireAuth(["subadmin"]));
 
 router.get("/", async (req, res, next) => {
   try {
-    const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 15;
+    const { page, limit } = clampPagination(req.query, 15, 100);
     const type = req.query.type; // 'categories', 'menu-items', or 'banners'
-    const search = req.query.search || "";
+    const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
     const cacheKey = `${req.user.id}_${type || 'full'}_${page}_${limit}`;
 
     // Fast cache hit for queries without search filter
@@ -112,10 +123,11 @@ router.get("/", async (req, res, next) => {
 
 router.post("/categories", async (req, res, next) => {
   try {
-    const category = await Category.create({ ...req.body, subAdminId: req.user.id });
+    const data = pickAllowed(req.body, ALLOWED_CATEGORY_FIELDS);
+    const category = await Category.create({ ...data, subAdminId: req.user.id });
     invalidateCatalogCache(req.user.id);
     if (req.io) {
-      req.io.to(req.user.id.toString()).emit("catalog_updated");
+      req.io.to(`admin:${req.user.id.toString()}`).to(req.user.id.toString()).emit("catalog_updated");
     }
     res.status(201).json(category);
   } catch (error) {
@@ -125,7 +137,8 @@ router.post("/categories", async (req, res, next) => {
 
 router.post("/categories/:id", async (req, res, next) => {
   try {
-    const [updatedCount] = await Category.update(req.body, {
+    const updateData = pickAllowed(req.body, ALLOWED_CATEGORY_FIELDS);
+    const [updatedCount] = await Category.update(updateData, {
       where: { id: req.params.id, subAdminId: req.user.id }
     });
 
@@ -137,7 +150,7 @@ router.post("/categories/:id", async (req, res, next) => {
 
     invalidateCatalogCache(req.user.id);
     if (req.io) {
-      req.io.to(req.user.id.toString()).emit("catalog_updated");
+      req.io.to(`admin:${req.user.id.toString()}`).to(req.user.id.toString()).emit("catalog_updated");
     }
     return res.json(category);
   } catch (error) {
@@ -183,7 +196,7 @@ router.delete("/categories/:id", async (req, res, next) => {
 
     invalidateCatalogCache(req.user.id);
     if (req.io) {
-      req.io.to(req.user.id.toString()).emit("catalog_updated");
+      req.io.to(`admin:${req.user.id.toString()}`).to(req.user.id.toString()).emit("catalog_updated");
     }
     return res.status(204).send();
   } catch (error) {
@@ -206,17 +219,24 @@ router.post("/menu-items", async (req, res, next) => {
       }
     }
 
-    if (req.body.category) {
-      req.body.categoryId = req.body.category;
+    const data = pickAllowed(req.body, ALLOWED_MENU_ITEM_FIELDS);
+    if (req.body.category && !data.categoryId) {
+      data.categoryId = req.body.category;
     }
-    const menuItem = await MenuItem.create({ ...req.body, subAdminId: req.user.id });
+    if (data.categoryId) {
+      const cat = await Category.findOne({ where: { id: data.categoryId, subAdminId: req.user.id } });
+      if (!cat) {
+        return res.status(400).json({ message: "Invalid category for this restaurant" });
+      }
+    }
+    const menuItem = await MenuItem.create({ ...data, subAdminId: req.user.id });
     const populatedMenuItem = await MenuItem.findOne({
       where: { id: menuItem.id },
       include: [{ model: Category, as: "category" }]
     });
     invalidateCatalogCache(req.user.id);
     if (req.io) {
-      req.io.to(req.user.id.toString()).emit("catalog_updated");
+      req.io.to(`admin:${req.user.id.toString()}`).to(req.user.id.toString()).emit("catalog_updated");
     }
     res.status(201).json(populatedMenuItem);
   } catch (error) {
@@ -243,10 +263,17 @@ router.get("/menu-items/:id", async (req, res, next) => {
 
 router.post("/menu-items/:id", async (req, res, next) => {
   try {
-    if (req.body.category) {
-      req.body.categoryId = req.body.category;
+    const updateData = pickAllowed(req.body, ALLOWED_MENU_ITEM_FIELDS);
+    if (req.body.category && !updateData.categoryId) {
+      updateData.categoryId = req.body.category;
     }
-    const [updatedCount] = await MenuItem.update(req.body, {
+    if (updateData.categoryId) {
+      const cat = await Category.findOne({ where: { id: updateData.categoryId, subAdminId: req.user.id } });
+      if (!cat) {
+        return res.status(400).json({ message: "Invalid category for this restaurant" });
+      }
+    }
+    const [updatedCount] = await MenuItem.update(updateData, {
       where: { id: req.params.id, subAdminId: req.user.id }
     });
 
@@ -261,7 +288,7 @@ router.post("/menu-items/:id", async (req, res, next) => {
 
     invalidateCatalogCache(req.user.id);
     if (req.io) {
-      req.io.to(req.user.id.toString()).emit("catalog_updated");
+      req.io.to(`admin:${req.user.id.toString()}`).to(req.user.id.toString()).emit("catalog_updated");
     }
     return res.json(menuItem);
   } catch (error) {
@@ -281,7 +308,7 @@ router.delete("/menu-items/:id", async (req, res, next) => {
 
     invalidateCatalogCache(req.user.id);
     if (req.io) {
-      req.io.to(req.user.id.toString()).emit("catalog_updated");
+      req.io.to(`admin:${req.user.id.toString()}`).to(req.user.id.toString()).emit("catalog_updated");
     }
     return res.status(204).send();
   } catch (error) {
@@ -304,10 +331,11 @@ router.post("/banners", async (req, res, next) => {
       }
     }
 
-    const banner = await Banner.create({ ...req.body, subAdminId: req.user.id });
+    const data = pickAllowed(req.body, ALLOWED_BANNER_FIELDS);
+    const banner = await Banner.create({ ...data, subAdminId: req.user.id });
     invalidateCatalogCache(req.user.id);
     if (req.io) {
-      req.io.to(req.user.id.toString()).emit("catalog_updated");
+      req.io.to(`admin:${req.user.id.toString()}`).to(req.user.id.toString()).emit("catalog_updated");
     }
     res.status(201).json(banner);
   } catch (error) {
@@ -331,7 +359,8 @@ router.get("/banners/:id", async (req, res, next) => {
 
 router.post("/banners/:id", async (req, res, next) => {
   try {
-    const [updatedCount] = await Banner.update(req.body, {
+    const updateData = pickAllowed(req.body, ALLOWED_BANNER_FIELDS);
+    const [updatedCount] = await Banner.update(updateData, {
       where: { id: req.params.id, subAdminId: req.user.id }
     });
 
@@ -343,7 +372,7 @@ router.post("/banners/:id", async (req, res, next) => {
 
     invalidateCatalogCache(req.user.id);
     if (req.io) {
-      req.io.to(req.user.id.toString()).emit("catalog_updated");
+      req.io.to(`admin:${req.user.id.toString()}`).to(req.user.id.toString()).emit("catalog_updated");
     }
     return res.json(banner);
   } catch (error) {
@@ -363,7 +392,7 @@ router.delete("/banners/:id", async (req, res, next) => {
 
     invalidateCatalogCache(req.user.id);
     if (req.io) {
-      req.io.to(req.user.id.toString()).emit("catalog_updated");
+      req.io.to(`admin:${req.user.id.toString()}`).to(req.user.id.toString()).emit("catalog_updated");
     }
     return res.status(204).send();
   } catch (error) {

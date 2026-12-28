@@ -6,7 +6,7 @@ function getB2Config() {
     b2KeyId: process.env.B2_KEY_ID,
     b2ApplicationKey: process.env.B2_APPLICATION_KEY,
     b2BucketName: process.env.B2_BUCKET_NAME || "dreamapp",
-    b2BucketId: process.env.B2_BUCKET_ID || "015ea13b9ee24fccae02031a",
+    b2BucketId: process.env.B2_BUCKET_ID || "",
   };
 }
 
@@ -52,7 +52,7 @@ async function authorizeB2() {
  */
 export async function uploadToB2(fileBuffer, originalName, mimeType) {
   const { b2KeyId, b2ApplicationKey, b2BucketId } = getB2Config();
-  if (!b2KeyId || !b2ApplicationKey) {
+  if (!b2KeyId || !b2ApplicationKey || !b2BucketId) {
     throw new Error("Backblaze B2 credentials missing in environment variables.");
   }
 
@@ -112,8 +112,21 @@ export async function getFileStreamFromB2(key) {
     throw new Error("Backblaze B2 credentials missing.");
   }
 
+  const normalizedKey = String(key || "").replace(/^\/+/, "");
+  if (
+    !normalizedKey ||
+    !normalizedKey.startsWith("uploads/") ||
+    normalizedKey.includes("..") ||
+    normalizedKey.includes("?") ||
+    normalizedKey.includes("#") ||
+    normalizedKey.includes("\\")
+  ) {
+    throw new Error("Invalid file key.");
+  }
+
   const authData = await authorizeB2();
-  const downloadUrl = `${authData.downloadUrl}/file/${b2BucketName}/${encodeURI(key)}`;
+  const safePath = normalizedKey.split("/").map(encodeURIComponent).join("/");
+  const downloadUrl = `${authData.downloadUrl}/file/${encodeURIComponent(b2BucketName)}/${safePath}`;
 
   const response = await fetch(downloadUrl, {
     headers: {

@@ -94,7 +94,10 @@ router.post("/send-bulk", async (req, res, next) => {
     if (!recipients || !Array.isArray(recipients) || recipients.length === 0) {
       return res.status(400).json({ message: "Recipients array is required." });
     }
-    if (!message) {
+    if (recipients.length > 50) {
+      return res.status(400).json({ message: "Maximum 50 recipients per bulk request." });
+    }
+    if (!message || typeof message !== "string") {
       return res.status(400).json({ message: "Message text is required." });
     }
 

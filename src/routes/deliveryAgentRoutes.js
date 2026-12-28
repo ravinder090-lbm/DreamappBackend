@@ -5,8 +5,12 @@ import { DeliveryAgent } from "../models/DeliveryAgent.js";
 import { Order } from "../models/Order.js";
 import { Table } from "../models/Table.js";
 import { invalidateOrdersCache } from "./orderRoutes.js";
+import { invalidateAuthStatusCache } from "../middleware/auth.js";
+import { pickAllowed, sanitizePublicOrder } from "../lib/security.js";
 
 const router = Router();
+const ALLOWED_AGENT_STATUSES = new Set(["available", "offline", "on-delivery", "busy"]);
+const ALLOWED_AGENT_FIELDS = ["name", "phone", "pin", "vehicleDetails", "status", "email"];
 
 // -----------------------------------------------------
 // DELIVERY AGENT OWN ROUTES (Logged in as agent)
@@ -66,7 +70,8 @@ router.patch("/my-orders/:orderId/status", requireAuth(["delivery_agent"]), asyn
     invalidateOrdersCache(order.subAdminId);
 
     if (req.io) {
-      req.io.to(order.subAdminId.toString()).emit("order_updated", order);
+      req.io.to(`admin:${order.subAdminId.toString()}`).emit("order_updated", order);
+      req.io.to(order.subAdminId.toString()).emit("order_updated", sanitizePublicOrder(order));
     }
 
     res.json(order);
@@ -78,7 +83,10 @@ router.patch("/my-orders/:orderId/status", requireAuth(["delivery_agent"]), asyn
 // Update agent's own status (available / offline / on-delivery)
 router.patch("/my-status", requireAuth(["delivery_agent"]), async (req, res, next) => {
   try {
-    const { status } = req.body;
+    const status = String(req.body.status || "").trim().toLowerCase();
+    if (!ALLOWED_AGENT_STATUSES.has(status)) {
+      return res.status(400).json({ message: "Invalid status value" });
+    }
     const agent = await DeliveryAgent.findByPk(req.user.id);
     if (!agent) {
       return res.status(404).json({ message: "Agent not found" });
@@ -144,8 +152,11 @@ router.get("/", async (req, res, next) => {
 
 router.post("/", async (req, res, next) => {
   try {
-    const agentData = { ...req.body, subAdminId: req.user.id };
-    
+    const agentData = { ...pickAllowed(req.body, ALLOWED_AGENT_FIELDS), subAdminId: req.user.id };
+    if (!agentData.phone || !agentData.pin) {
+      return res.status(400).json({ message: "Phone and PIN are required" });
+    }
+
     // check if phone exists for this subadmin
     const existing = await DeliveryAgent.findOne({
       where: { phone: agentData.phone, subAdminId: req.user.id }
@@ -170,16 +181,18 @@ router.patch("/:id", async (req, res, next) => {
       return res.status(404).json({ message: "Delivery agent not found" });
     }
 
-    if (req.body.phone && req.body.phone !== agent.phone) {
+    const updateData = pickAllowed(req.body, ALLOWED_AGENT_FIELDS);
+    if (updateData.phone && updateData.phone !== agent.phone) {
       const existing = await DeliveryAgent.findOne({
-        where: { phone: req.body.phone, subAdminId: req.user.id }
+        where: { phone: updateData.phone, subAdminId: req.user.id }
       });
       if (existing) {
         return res.status(400).json({ message: "Agent with this phone number already exists" });
       }
     }
 
-    await agent.update(req.body);
+    await agent.update(updateData);
+    invalidateAuthStatusCache(agent.id);
     res.json(agent);
   } catch (error) {
     next(error);
@@ -194,6 +207,7 @@ router.delete("/:id", async (req, res, next) => {
     if (!agent) {
       return res.status(404).json({ message: "Delivery agent not found" });
     }
+    invalidateAuthStatusCache(agent.id);
     await agent.destroy();
     res.status(204).send();
   } catch (error) {

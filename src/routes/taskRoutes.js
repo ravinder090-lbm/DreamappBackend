@@ -1,11 +1,16 @@
 import { Router } from "express";
 import { Task } from "../models/Task.js";
+import { requireAuth } from "../middleware/auth.js";
+import { pickAllowed } from "../lib/security.js";
 
 const router = Router();
+const ALLOWED_TASK_FIELDS = ["title", "completed", "description"];
+
+router.use(requireAuth(["superadmin"]));
 
 router.get("/", async (req, res, next) => {
   try {
-    const tasks = await Task.findAll({ order: [["createdAt", "DESC"]] });
+    const tasks = await Task.findAll({ order: [["createdAt", "DESC"]], limit: 100 });
     res.json(tasks);
   } catch (error) {
     next(error);
@@ -14,7 +19,7 @@ router.get("/", async (req, res, next) => {
 
 router.post("/", async (req, res, next) => {
   try {
-    const task = await Task.create({ title: req.body.title });
+    const task = await Task.create({ title: String(req.body.title || "").trim() });
     res.status(201).json(task);
   } catch (error) {
     next(error);
@@ -23,8 +28,9 @@ router.post("/", async (req, res, next) => {
 
 router.patch("/:id", async (req, res, next) => {
   try {
-    const [updatedCount] = await Task.update(req.body, {
-      where: { id: req.params.id }
+    const updateData = pickAllowed(req.body, ALLOWED_TASK_FIELDS);
+    const [updatedCount] = await Task.update(updateData, {
+      where: { id: req.params.id },
     });
 
     if (updatedCount === 0) {
@@ -41,21 +47,14 @@ router.patch("/:id", async (req, res, next) => {
 router.delete("/:id", async (req, res, next) => {
   try {
     const task = await Task.findByPk(req.params.id);
-
     if (!task) {
       return res.status(404).json({ message: "Task not found" });
     }
-
     await Task.destroy({ where: { id: req.params.id } });
     return res.status(204).send();
   } catch (error) {
     return next(error);
   }
-});
-
-router.use((error, req, res, next) => {
-  console.error(error);
-  res.status(500).json({ message: "Something went wrong" });
 });
 
 export default router;

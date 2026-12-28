@@ -1,76 +1,78 @@
+import crypto from "crypto";
 import express from "express";
 
 const router = express.Router();
 
-// The verify token. In production, this should be in an environment variable.
-const VERIFY_TOKEN = process.env.WEBHOOK_VERIFY_TOKEN || "my_webhook_verify_token";
-
 // GET request to verify the webhook (Meta WhatsApp API requirement)
 router.get("/", (req, res) => {
-  console.log("webhoookkkkkkk workingggeedrrrrrrrg")
+  const verifyToken = process.env.WEBHOOK_VERIFY_TOKEN;
+  if (!verifyToken) {
+    return res.status(503).send("Webhook verify token not configured");
+  }
+
   const mode = req.query["hub.mode"];
   const token = req.query["hub.verify_token"];
   const challenge = req.query["hub.challenge"];
-  return res.status(200).send(challenge);
-  // Check if a token and mode were sent
+
   if (mode && token) {
-    // Check the mode and token sent are correct
-    if (mode === "subscribe" && token === VERIFY_TOKEN) {
-      // Respond with 200 OK and challenge token from the request
-      console.log("WEBHOOK_VERIFIED");
-      res.status(200).send(challenge);
-    } else {
-      // Responds with '403 Forbidden' if verify tokens do not match
-      res.sendStatus(403);
+    const tokenBuf = Buffer.from(String(token), "utf8");
+    const expectedBuf = Buffer.from(String(verifyToken), "utf8");
+    const matches =
+      tokenBuf.length === expectedBuf.length &&
+      crypto.timingSafeEqual(tokenBuf, expectedBuf);
+
+    if (mode === "subscribe" && matches) {
+      return res.status(200).send(String(challenge || ""));
     }
-  } else {
-    // Return 400 if mode or token is missing
-    res.sendStatus(400);
+    return res.sendStatus(403);
   }
+
+  return res.sendStatus(400);
 });
+
+// Verify Meta X-Hub-Signature-256 when WHATSAPP_APP_SECRET is configured
+function verifySignature(req) {
+  const appSecret = process.env.WHATSAPP_APP_SECRET;
+  if (!appSecret) {
+    return process.env.NODE_ENV !== "production";
+  }
+  const sigHeader = req.headers["x-hub-signature-256"];
+  if (!sigHeader || typeof sigHeader !== "string" || !req.rawBody) {
+    return false;
+  }
+  const expected =
+    "sha256=" +
+    crypto.createHmac("sha256", appSecret).update(req.rawBody).digest("hex");
+  const sigBuf = Buffer.from(sigHeader, "utf8");
+  const expBuf = Buffer.from(expected, "utf8");
+  return sigBuf.length === expBuf.length && crypto.timingSafeEqual(sigBuf, expBuf);
+}
 
 // POST request to receive incoming messages and status updates
 router.post("/", (req, res) => {
-  const body = req.body;
-console.log("webhoookkkkkkk workingggg")
-  // Check if this is an event from a WhatsApp API
-  if (body.object) {
-    // Parse the request body
-    if (
-      body.entry &&
-      body.entry[0].changes &&
-      body.entry[0].changes[0] &&
-      body.entry[0].changes[0].value.messages &&
-      body.entry[0].changes[0].value.messages[0]
-    ) {
-      const phoneNumberId = body.entry[0].changes[0].value.metadata.phone_number_id;
-      const from = body.entry[0].changes[0].value.messages[0].from; // Extract the phone number from the webhook payload
-      const msgBody = body.entry[0].changes[0].value.messages[0].text.body; // Extract the message text from the webhook payload
-
-      console.log(`Received message from ${from} to ${phoneNumberId}: ${msgBody}`);
-      
-      // Here you would typically process the incoming message, e.g., save it to the database,
-      // trigger a workflow, or send a reply.
-    } else if (
-      body.entry &&
-      body.entry[0].changes &&
-      body.entry[0].changes[0] &&
-      body.entry[0].changes[0].value.statuses &&
-      body.entry[0].changes[0].value.statuses[0]
-    ) {
-      const status = body.entry[0].changes[0].value.statuses[0].status;
-      const recipientId = body.entry[0].changes[0].value.statuses[0].recipient_id;
-      console.log(`Received status update for message to ${recipientId}: ${status}`);
-    } else {
-       console.log("Received a webhook event, but it didn't contain a typical message or status update payload.", JSON.stringify(body, null, 2));
-    }
-
-    // Return a '200 OK' response to all requests
-    res.status(200).send("EVENT_RECEIVED");
-  } else {
-    // Return a '404 Not Found' if event is not from a WhatsApp API
-    res.sendStatus(404);
+  if (!verifySignature(req)) {
+    return res.sendStatus(401);
   }
+
+  const body = req.body;
+  if (!body || !body.object) {
+    return res.sendStatus(404);
+  }
+
+  const entryValue = body.entry?.[0]?.changes?.[0]?.value;
+  const message = entryValue?.messages?.[0];
+  const statusObj = entryValue?.statuses?.[0];
+
+  if (message) {
+    const phoneNumberId = entryValue?.metadata?.phone_number_id || "";
+    const from = message.from || "";
+    const msgBody = message.text?.body || `[${message.type || "non-text"}]`;
+    console.log(`Webhook message from ${from} to ${phoneNumberId}: ${msgBody}`);
+  } else if (statusObj) {
+    console.log(`Webhook status for ${statusObj.recipient_id}: ${statusObj.status}`);
+  }
+
+  return res.status(200).send("EVENT_RECEIVED");
 });
 
 export default router;

@@ -4,3 +4,12 @@
 !node_modules/**/dist/**
 .local-db
 local-db.log
+.env
+.env.*
+!.env.example
+sessions
+uploads/*.apk
+*.log
+src/test*.js
+test-*.js
+test_*.js

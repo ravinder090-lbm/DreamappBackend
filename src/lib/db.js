@@ -28,8 +28,12 @@ if (!databaseUrlRaw) {
   throw new Error("DATABASE_URL or DATABASE_URL_TRANSACTION must be set.");
 }
 
-// Use direct Neon endpoint to avoid DNS ENOTFOUND issues and pooler cold-start latency
-const databaseUrl = databaseUrlRaw.replace("-pooler.", ".");
+const isVercel = Boolean(process.env.VERCEL);
+// Keep the pooler URL on serverless (Vercel) to avoid exhausting PostgreSQL max_connections.
+// On persistent/local servers, use the direct Neon endpoint to avoid DNS ENOTFOUND issues with -pooler.
+const databaseUrl = isVercel
+  ? databaseUrlRaw
+  : databaseUrlRaw.replace("-pooler.", ".");
 const parsedDbUrl = new URL(databaseUrl);
 const dbHostname = parsedDbUrl.hostname.toLowerCase();
 const dbPort = Number(parsedDbUrl.port) || 5432;
@@ -44,14 +48,14 @@ const useSsl =
 
 const dialectOptions = {
   keepAlive: true,
-  // Disable prepared statements — required for PgBouncer transaction mode
   statement_timeout: 30000,
 };
 
 if (useSsl) {
   dialectOptions.ssl = {
     require: true,
-    rejectUnauthorized: false,
+    // Set DB_SSL_REJECT_UNAUTHORIZED=true when CA certs are installed in production
+    rejectUnauthorized: process.env.DB_SSL_REJECT_UNAUTHORIZED === "true",
   };
 }
 
@@ -60,13 +64,12 @@ export const sequelize = new Sequelize(databaseUrl, {
   logging: false,
   dialectOptions,
   pool: {
-    max: 10,
-    min: isLocalDb ? 1 : 2,
+    max: isVercel ? 2 : 10,
+    min: isVercel ? 0 : isLocalDb ? 1 : 2,
     acquire: 30000,
-    idle: 300000,
-    evict: 60000,
+    idle: isVercel ? 10000 : 300000,
+    evict: isVercel ? 10000 : 60000,
   },
-  // Disable prepared statements for PgBouncer transaction mode compatibility
   query: {
     raw: false,
   },
@@ -107,17 +110,24 @@ export async function connectDB() {
     }
     await sequelize.query('ALTER TABLE "Tables" ADD COLUMN IF NOT EXISTS "tableType" VARCHAR(255) DEFAULT \'table\';').catch(() => {});
     await sequelize.query('ALTER TABLE "SuperAdmins" ADD COLUMN IF NOT EXISTS "enabledMenuThemes" JSONB DEFAULT \'["default", "modern", "dark", "list", "elegant", "lapinoz", "food-app", "custom"]\'::jsonb;').catch(() => {});
+    // Performance indexes (safe IF NOT EXISTS)
+    await sequelize.query('CREATE INDEX IF NOT EXISTS "idx_bookings_subadmin_date" ON "Bookings" ("subAdminId", "date");').catch(() => {});
+    await sequelize.query('CREATE INDEX IF NOT EXISTS "idx_bookings_customer_phone" ON "Bookings" ("customerPhone");').catch(() => {});
+    await sequelize.query('CREATE INDEX IF NOT EXISTS "idx_orders_table_id" ON "Orders" ("tableId");').catch(() => {});
+    await sequelize.query('CREATE INDEX IF NOT EXISTS "idx_orders_delivery_agent_id" ON "Orders" ("deliveryAgentId");').catch(() => {});
+    await sequelize.query('CREATE INDEX IF NOT EXISTS "idx_delivery_agents_phone" ON "DeliveryAgents" ("phone");').catch(() => {});
     console.log("Database connected & models ready.");
 
-    if (!isLocalDb) {
+    if (!isLocalDb && !isVercel) {
       // Keep database connection and compute alive to prevent Neon cold-start delays
-      setInterval(async () => {
+      const heartbeatTimer = setInterval(async () => {
         try {
           await sequelize.query('SELECT 1;');
         } catch (err) {
           // Silent catch for background heartbeat
         }
       }, 150000); // Every 2.5 minutes
+      if (heartbeatTimer.unref) heartbeatTimer.unref();
     }
   } catch (error) {
     console.error("Unable to connect to the database:", error);

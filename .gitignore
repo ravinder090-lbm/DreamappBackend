@@ -7,6 +7,9 @@ npm-debug.log*
 server/.env
 client/.env.local
 public/uploads
+uploads/*.apk
 .vercel
 .local-db
 local-db.log
+.env.*
+!.env.example
