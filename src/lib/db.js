@@ -110,6 +110,27 @@ export async function connectDB() {
     }
     await sequelize.query('ALTER TABLE "Tables" ADD COLUMN IF NOT EXISTS "tableType" VARCHAR(255) DEFAULT \'table\';').catch(() => {});
     await sequelize.query('ALTER TABLE "SuperAdmins" ADD COLUMN IF NOT EXISTS "enabledMenuThemes" JSONB DEFAULT \'["default", "modern", "dark", "list", "elegant", "lapinoz", "food-app", "custom"]\'::jsonb;').catch(() => {});
+    await sequelize.query('ALTER TABLE "SubAdmins" ADD COLUMN IF NOT EXISTS "shortCode" VARCHAR(16);').catch(() => {});
+    await sequelize.query('CREATE UNIQUE INDEX IF NOT EXISTS "idx_subadmins_short_code" ON "SubAdmins" ("shortCode") WHERE "shortCode" IS NOT NULL;').catch(() => {});
+    // Backfill shortCode for any existing SubAdmin rows missing one
+    try {
+      const { SubAdmin } = await import("../models/SubAdmin.js");
+      const { generateUniqueShortCode } = await import("./shortCode.js");
+      const { Op } = await import("sequelize");
+      const missingCodes = await SubAdmin.findAll({
+        where: { [Op.or]: [{ shortCode: null }, { shortCode: "" }] },
+        attributes: ["id"],
+      });
+      for (const sa of missingCodes) {
+        const code = await generateUniqueShortCode(SubAdmin);
+        await SubAdmin.update({ shortCode: code }, { where: { id: sa.id } });
+      }
+      if (missingCodes.length > 0) {
+        console.log(`Backfilled shortCode for ${missingCodes.length} restaurant(s).`);
+      }
+    } catch (err) {
+      console.warn("shortCode backfill skipped:", err.message);
+    }
     // Performance indexes (safe IF NOT EXISTS)
     await sequelize.query('CREATE INDEX IF NOT EXISTS "idx_bookings_subadmin_date" ON "Bookings" ("subAdminId", "date");').catch(() => {});
     await sequelize.query('CREATE INDEX IF NOT EXISTS "idx_bookings_customer_phone" ON "Bookings" ("customerPhone");').catch(() => {});

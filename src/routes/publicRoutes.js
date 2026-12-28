@@ -20,8 +20,25 @@ import { notifyOrderReady } from "../lib/orderNotifications.js";
 import { geocodeAddress, getHaversineDistance } from "../lib/googleMaps.js";
 import { invalidateOrdersCache, releaseTableIfIdle, sanitizeOrderItems } from "./orderRoutes.js";
 import { sanitizePublicOrder, escapeLike, safeCompare, createRateLimiter } from "../lib/security.js";
+import { SHORT_CODE_REGEX } from "../lib/shortCode.js";
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isValidRestaurantRef(value) {
+  const s = String(value || "").trim();
+  return UUID_REGEX.test(s) || SHORT_CODE_REGEX.test(s);
+}
+
+async function resolveSubAdminByIdOrCode(ref, attributes) {
+  const clean = String(ref || "").trim();
+  if (UUID_REGEX.test(clean)) {
+    return SubAdmin.findOne({ where: { id: clean }, attributes });
+  }
+  if (SHORT_CODE_REGEX.test(clean)) {
+    return SubAdmin.findOne({ where: { shortCode: clean }, attributes });
+  }
+  return null;
+}
 const pinRateLimiter = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 15, keyPrefix: "pin", message: "Too many PIN attempts. Please try again later." });
 
 function createWaiterToken(subAdminId, waiterName = "") {
@@ -670,20 +687,18 @@ router.get("/place-details", async (req, res, next) => {
   }
 });
 
-// GET /api/public/kds/:subAdminId - Fetch active orders for a particular subadmin KDS screen
+// GET /api/public/kds/:subAdminId - Fetch active orders for a particular subadmin KDS / Queue screen (supports UUID or shortCode)
 router.get("/kds/:subAdminId", async (req, res, next) => {
   try {
-    const { subAdminId } = req.params;
-    if (!UUID_REGEX.test(subAdminId)) {
-      return res.status(400).json({ message: "Invalid restaurant ID format" });
+    const rawRef = String(req.params.subAdminId || "").trim();
+    if (!isValidRestaurantRef(rawRef)) {
+      return res.status(400).json({ message: "Invalid restaurant ID or code" });
     }
-    const subAdmin = await SubAdmin.findOne({
-      where: { id: subAdminId },
-      attributes: ["id", "name", "themeColor", "logo", "orderTone"]
-    });
+    const subAdmin = await resolveSubAdminByIdOrCode(rawRef, ["id", "shortCode", "name", "themeColor", "logo", "orderTone"]);
     if (!subAdmin) {
       return res.status(404).json({ message: "Restaurant not found" });
     }
+    const resolvedId = subAdmin.id;
 
     const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000); // 24 hours for completed orders
     const activeStatuses = ["pending", "Pending", "PENDING", "preparing", "Preparing", "PREPARING"];
@@ -691,7 +706,7 @@ router.get("/kds/:subAdminId", async (req, res, next) => {
 
     const orders = await Order.findAll({
       where: {
-        subAdminId,
+        subAdminId: resolvedId,
         [Op.or]: [
           { status: { [Op.in]: activeStatuses } },
           {
@@ -712,7 +727,7 @@ router.get("/kds/:subAdminId", async (req, res, next) => {
     });
 
     const sanitizedOrders = orders.map(sanitizePublicOrder);
-    const kdsToken = createKdsToken(subAdminId);
+    const kdsToken = createKdsToken(resolvedId);
     return res.json({ subAdmin, orders: sanitizedOrders, kdsToken });
   } catch (error) {
     return next(error);
@@ -918,40 +933,54 @@ export function invalidateWaiterCache(subAdminId) {
   if (subAdminId) waiterCache.delete(subAdminId.toString());
 }
 
-// GET /api/public/waiter/:subAdminId - Fetch tables, categories, menu items for Waiter App
+// GET /api/public/waiter/:subAdminId - Fetch tables, categories, menu items for Waiter App (supports UUID or shortCode)
 router.get("/waiter/:subAdminId", async (req, res, next) => {
   try {
-    const { subAdminId } = req.params;
-    if (!UUID_REGEX.test(subAdminId)) {
-      return res.status(400).json({ message: "Invalid restaurant ID format" });
+    const rawRef = String(req.params.subAdminId || "").trim();
+    if (!isValidRestaurantRef(rawRef)) {
+      return res.status(400).json({ message: "Invalid restaurant ID or code" });
     }
     const now = Date.now();
-    const cached = waiterCache.get(subAdminId);
+    const refSubAdmin = await resolveSubAdminByIdOrCode(rawRef, [
+      "id",
+      "shortCode",
+      "name",
+      "themeColor",
+      "logo",
+      "sgstPercent",
+      "cgstPercent",
+      "waiterPin",
+      "waiterName",
+      "waiterPassword",
+      "waiters",
+    ]);
+    if (!refSubAdmin) {
+      return res.status(404).json({ message: "Restaurant not found" });
+    }
+    const resolvedId = refSubAdmin.id;
+    const cached = waiterCache.get(resolvedId);
     if (cached && cached.expiresAt > now) {
       return res.json(cached.data);
     }
 
-    const [subAdmin, tables, categories, menuItems] = await Promise.all([
-      SubAdmin.findOne({
-        where: { id: subAdminId },
-        attributes: ["id", "name", "themeColor", "logo", "sgstPercent", "cgstPercent", "waiterPin", "waiterName", "waiterPassword", "waiters"]
-      }),
+    const [tables, categories, menuItems] = await Promise.all([
       Table.findAll({
-        where: { subAdminId, status: { [Op.ne]: "inactive" } },
+        where: { subAdminId: resolvedId, status: { [Op.ne]: "inactive" } },
         attributes: ["id", "_id", "name", "status"],
         order: [["name", "ASC"]]
       }),
       Category.findAll({
-        where: { subAdminId },
+        where: { subAdminId: resolvedId },
         attributes: ["id", "_id", "name"],
         order: [["name", "ASC"]]
       }),
       MenuItem.findAll({
-        where: { subAdminId, available: true },
+        where: { subAdminId: resolvedId, available: true },
         attributes: ["id", "_id", "name", "price", "image", "description", "categoryId"],
         order: [["createdAt", "DESC"]]
       })
     ]);
+    const subAdmin = refSubAdmin;
 
     if (!subAdmin) {
       return res.status(404).json({ message: "Restaurant not found" });
@@ -973,7 +1002,7 @@ router.get("/waiter/:subAdminId", async (req, res, next) => {
     }
 
     const responseData = { subAdmin: subAdminData, tables, categories, menuItems };
-    waiterCache.set(subAdminId, { data: responseData, expiresAt: now + 30000 });
+    waiterCache.set(resolvedId, { data: responseData, expiresAt: now + 30000 });
     return res.json(responseData);
   } catch (error) {
     return next(error);
@@ -1327,16 +1356,14 @@ router.get("/download/waiter-apk", (req, res) => {
   return res.status(404).json({ message: "Waiter APK file is currently being generated. Please use the QR code." });
 });
 
-// GET /api/public/waiter/:subAdminId/orders - Get active orders for Waiter App
+// GET /api/public/waiter/:subAdminId/orders - Get active orders for Waiter App (supports UUID or shortCode)
 router.get("/waiter/:subAdminId/orders", async (req, res, next) => {
   try {
-    const { subAdminId } = req.params;
-    if (!UUID_REGEX.test(subAdminId)) {
-      return res.status(400).json({ message: "Invalid restaurant ID format" });
+    const rawRef = String(req.params.subAdminId || "").trim();
+    if (!isValidRestaurantRef(rawRef)) {
+      return res.status(400).json({ message: "Invalid restaurant ID or code" });
     }
-    const subAdmin = await SubAdmin.findByPk(subAdminId, {
-      attributes: ["id", "waiterPin", "waiters", "waiterName", "waiterPassword"]
-    });
+    const subAdmin = await resolveSubAdminByIdOrCode(rawRef, ["id", "waiterPin", "waiters", "waiterName", "waiterPassword"]);
     if (!subAdmin) {
       return res.status(404).json({ message: "Restaurant not found" });
     }
@@ -1348,7 +1375,7 @@ router.get("/waiter/:subAdminId/orders", async (req, res, next) => {
     const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
     const orders = await Order.findAll({
       where: {
-        subAdminId,
+        subAdminId: subAdmin.id,
         createdAt: { [Op.gte]: oneDayAgo },
         status: { [Op.in]: ["pending", "accepted", "preparing", "ready", "served"] }
       },
@@ -1362,17 +1389,15 @@ router.get("/waiter/:subAdminId/orders", async (req, res, next) => {
   }
 });
 
-// GET /api/public/waiter/:subAdminId/users - Search users by phone or name for Waiter App
+// GET /api/public/waiter/:subAdminId/users - Search users by phone or name for Waiter App (supports UUID or shortCode)
 router.get("/waiter/:subAdminId/users", async (req, res, next) => {
   try {
-    const { subAdminId } = req.params;
+    const rawRef = String(req.params.subAdminId || "").trim();
     const rawSearch = typeof req.query.search === "string" ? req.query.search.trim() : "";
-    if (!UUID_REGEX.test(subAdminId)) {
-      return res.status(400).json({ message: "Invalid restaurant ID format" });
+    if (!isValidRestaurantRef(rawRef)) {
+      return res.status(400).json({ message: "Invalid restaurant ID or code" });
     }
-    const subAdmin = await SubAdmin.findByPk(subAdminId, {
-      attributes: ["id", "waiterPin", "waiters", "waiterName", "waiterPassword"]
-    });
+    const subAdmin = await resolveSubAdminByIdOrCode(rawRef, ["id", "waiterPin", "waiters", "waiterName", "waiterPassword"]);
     if (!subAdmin) {
       return res.status(404).json({ message: "Restaurant not found" });
     }
@@ -1388,7 +1413,7 @@ router.get("/waiter/:subAdminId/users", async (req, res, next) => {
 
     const users = await User.findAll({
       where: {
-        subAdminId,
+        subAdminId: subAdmin.id,
         [Op.or]: [
           { phone: { [Op.iLike]: `%${safeSearch}%` } },
           { name: { [Op.iLike]: `%${safeSearch}%` } }

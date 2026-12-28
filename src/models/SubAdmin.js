@@ -1,6 +1,7 @@
 import { DataTypes, Model } from "sequelize";
 import bcrypt from "bcrypt";
 import { sequelize } from "../lib/db.js";
+import { generateShortCode } from "../lib/shortCode.js";
 
 export class SubAdmin extends Model {
   async comparePassword(password) {
@@ -176,11 +177,21 @@ SubAdmin.init(
       type: DataTypes.STRING,
       defaultValue: "active",
     },
+    shortCode: {
+      type: DataTypes.STRING(16),
+      allowNull: true,
+      unique: true,
+    },
   },
   {
     sequelize,
     modelName: "SubAdmin",
     hooks: {
+      beforeValidate: (subadmin) => {
+        if (!subadmin.shortCode) {
+          subadmin.shortCode = generateShortCode(6);
+        }
+      },
       beforeSave: async (subadmin) => {
         if (subadmin.changed("password")) {
           subadmin.password = await bcrypt.hash(subadmin.password, 10);

@@ -19,6 +19,7 @@ import nodemailer from "nodemailer";
 import bcrypt from "bcrypt";
 import { getWaiterCredentials, hasWaiterCredentials, publicWaiterCredentials, waiterNameKey } from "../lib/waiterCredentials.js";
 import { clampPagination, safeCompare } from "../lib/security.js";
+import { ensureSubAdminShortCode } from "../lib/shortCode.js";
 
 const otpCache = new Map();
 const otpSendCooldown = new Map();
@@ -127,6 +128,7 @@ export async function getGlobalEnabledThemes() {
 function configPayload(subAdmin) {
   const waiters = publicWaiterCredentials(subAdmin);
   return {
+    shortCode: subAdmin.shortCode || "",
     address: subAdmin.address || "",
     deliveryRadius: subAdmin.deliveryRadius || 0,
     lat: subAdmin.lat || 0,
@@ -560,6 +562,7 @@ router.get("/config", requireAuth(["subadmin"]), async (req, res, next) => {
     if (!subAdmin) {
       return res.status(404).json({ message: "Subadmin not found" });
     }
+    await ensureSubAdminShortCode(subAdmin, SubAdmin);
     const enabledMenuThemes = await getGlobalEnabledThemes();
     const payload = configPayload(subAdmin);
     payload.enabledMenuThemes = enabledMenuThemes;
